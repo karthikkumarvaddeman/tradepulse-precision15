@@ -7,10 +7,10 @@ import type { Candle, IndexSymbol, MarketSnapshot, OptionCandidate, OptionType, 
 import { getInstruments, listOptionContracts, nearestExpiry, resolveFuturesInstrument, resolveIndexInstrument, type Instrument } from "../broker/instrumentMaster.js";
 import { fetchHistoricalCandles, fetchQuotes, requestAccessToken, type KiteCredentials, type KiteCandle } from "../broker/kiteClient.js";
 import { buildFuturesIndicators, buildHourlyIndicators, buildSpotIndicators15m } from "./snapshotBuilder.js";
-import { completedCandles, isMarketOpen, isWithinEntryWindow, istDateKey } from "./marketClock.js";
+import { completedCandles, getFoCloseTime, isFoExpiryDay, isMarketOpen, isWithinEntryWindow, istDateKey } from "./marketClock.js";
 import { evaluatePrecision15 } from "../strategy/precisionStrategy.js";
-import { altEntryAction, supertrendFlipAt } from "../strategy/altStrategies.js";
-import { ema, supertrend, vwap } from "../indicators/indicators.js";
+import { altEntryAction, approximatePOC, bbBreakout20x1_5, dayHiLoBreakout, pocSignal, stFlipHistWithRange, supertrendFlipAt, swingBreak8 } from "../strategy/altStrategies.js";
+import { atr, ema, supertrend, vwap } from "../indicators/indicators.js";
 import { chooseLiquidOption } from "../options/optionSelector.js";
 import { calculateAffordableLots, DEFAULT_RISK_CONFIG, hasHitDailyLossLimit } from "../risk/riskManager.js";
 import { DailySignalLimiter } from "./dailySignalLimiter.js";
@@ -18,6 +18,8 @@ import { SignalStore } from "./signalStore.js";
 import { TelegramNotifier } from "../notifications/telegram.js";
 
 const SYMBOLS: IndexSymbol[] = ["NIFTY", "SENSEX"];
+// Nifty 50 equity basket for stock buy/sell alerts (ST flip on 15m, manual execution).
+export const NIFTY50: string[] = ["ADANIENT","ADANIPORTS","APOLLOHOSP","ASIANPAINT","AXISBANK","BAJAJ-AUTO","BAJFINANCE","BAJAJFEST","BEL","BHARTIARTL","CIPLA","COALINDIA","DRREDDY","EICHERMOT","GRASIM","HCLTECH","HDFCBANK","HDFCLIFE","HEROMOTOCO","HINDALCO","HINDUNILVR","ICICIBANK","ITC","INDUSINDBK","INFY","JSWSTEEL","KOTAKBANK","LT","M&M","MARUTI","NTPC","NESTLEIND","ONGC","POWERGRID","RELIANCE","SBILIFE","SBIN","SHRIRAMFIN","SUNPHARMA","TCS","TATACONSUM","TATASTEEL","TECHM","TITAN","TRENT","ULTRACEMCO","UNITDSPR","WIPRO"];
 const SPOT_EXCHANGE: Record<IndexSymbol, string> = { NIFTY: "NSE", SENSEX: "BSE" };
 const FUTURES_EXCHANGE: Record<IndexSymbol, "NFO" | "BFO"> = { NIFTY: "NFO", SENSEX: "BFO" };
 const OPTION_RULES = {
@@ -51,10 +53,32 @@ export interface EngineStatus {
   dailyLossLimitHit: boolean;
   symbols: Record<IndexSymbol, SymbolStatus>;
   latestSignals: Partial<Record<IndexSymbol, TradingSignal>>;
+  stockPaper: StockPaperTrade[];
+  stockPaperClosed: StockPaperTrade[];
+  bbPaper: StockPaperTrade[];
+  bbPaperClosed: StockPaperTrade[];
+  swingPaper: StockPaperTrade[];
+  swingPaperClosed: StockPaperTrade[];
+  futuresPaper: StockPaperTrade[];
+  futuresPaperClosed: StockPaperTrade[];
+  pocPaper: StockPaperTrade[];
+  pocPaperClosed: StockPaperTrade[];
+}
+
+export interface StockPaperTrade {
+  sym: string; action: string; entry: number; sl: number; tgt: number;
+  entryTs: string; status: "OPEN" | "WIN" | "LOSS" | "EOD";
+  pnlPct: number | null; exit?: number;
 }
 
 function toCandle(k: KiteCandle): Candle {
   return { timestamp: k.timestamp, open: k.open, high: k.high, low: k.low, close: k.close, volume: k.volume, complete: true };
+}
+
+/** Candles whose 15m completion falls on `now`'s IST date (intraday session pool). */
+function sessionCandlesToday(series: Candle[], now: Date, timeZone: string): Candle[] {
+  const todayKey = istDateKey(now, timeZone);
+  return series.filter((c) => istDateKey(new Date(Date.parse(c.timestamp) + 15 * 60_000), timeZone) === todayKey);
 }
 
 function roundToTick(price: number, tickSize: number, round: "up" | "down"): number {
@@ -84,6 +108,31 @@ export class SignalEngine {
   private readonly watchlistSeen = new Set<string>();
   private watchlistDateKey = "";
   private lastBriefAt = 0;
+  private lastPreMarketKey = "";
+  private stockScanSlot = -1;
+  private stockScanDateKey = "";
+  private readonly stockSeen = new Set<string>();
+  private stockPaperDateKey = "";
+  private readonly stockPaper = new Map<string, StockPaperTrade>();
+  private readonly stockPaperClosed: StockPaperTrade[] = [];
+  private bbPaperDateKey = "";
+  private readonly bbPaper = new Map<string, StockPaperTrade>();
+  private readonly bbPaperClosed: StockPaperTrade[] = [];
+  private readonly bbSeen = new Set<string>();
+  private swingPaperDateKey = "";
+  private readonly swingPaper = new Map<string, StockPaperTrade>();
+  private readonly swingPaperClosed: StockPaperTrade[] = [];
+  private readonly swingSeen = new Set<string>();
+  private futuresScanSlot = -1;
+  private futuresScanDateKey = "";
+  private readonly futuresSeen = new Set<string>();
+  private readonly futuresPaper = new Map<string, StockPaperTrade>();
+  private readonly futuresPaperClosed: StockPaperTrade[] = [];
+  private pocScanSlot = -1;
+  private pocScanDateKey = "";
+  private readonly pocSeen = new Set<string>();
+  private readonly pocPaper = new Map<string, StockPaperTrade>();
+  private readonly pocPaperClosed: StockPaperTrade[] = [];
   private readonly envFilePath = path.resolve(process.cwd(), ".env");
 
   constructor(options: { store: SignalStore; pollMs?: number }) {
@@ -219,6 +268,16 @@ export class SignalEngine {
       dailyLossLimitHit: capitalConfigured && hasHitDailyLossLimit(env.TRADING_CAPITAL_INR, dailyRealizedPnlInr, env.MAX_DAILY_LOSS_PERCENT),
       symbols,
       latestSignals: Object.fromEntries(this.store.latestBySymbol()),
+      stockPaper: [...this.stockPaper.values()],
+      stockPaperClosed: [...this.stockPaperClosed],
+      bbPaper: [...this.bbPaper.values()],
+      bbPaperClosed: [...this.bbPaperClosed],
+      swingPaper: [...this.swingPaper.values()],
+      swingPaperClosed: [...this.swingPaperClosed],
+      futuresPaper: [...this.futuresPaper.values()],
+      futuresPaperClosed: [...this.futuresPaperClosed],
+      pocPaper: [...this.pocPaper.values()],
+      pocPaperClosed: [...this.pocPaperClosed],
     };
   }
 
@@ -259,6 +318,12 @@ export class SignalEngine {
       await this.updatePaperTrades(new Date());
       await this.updateWatchlist(new Date());
       await this.maybeMarketBrief(new Date());
+      await this.maybePreMarketBrief(new Date());
+      await this.maybeStockScan(new Date());
+      await this.maybeBBScan(new Date());
+      await this.maybeSwingScan(new Date());
+      await this.maybeFuturesScan(new Date());
+      await this.maybePOCScan(new Date());
     } finally {
       this.tickInProgress = false;
     }
@@ -342,10 +407,17 @@ export class SignalEngine {
         // occurred while the engine had no valid data (e.g. expired Kite
         // token) still produces a signal, marked as a late catch-up.
         const dayStartIdx = Math.max(0, spot15m.length - todayCandles.length);
+        // Flip-validity filter (180d analysis): ignore flips on candles whose
+        // range < 0.8x ATR — quiet-tape flips carried ~all of the edge.
+        const dayAtr = atr(spot15m.slice(Math.max(0, dayStartIdx - 60), dayStartIdx));
         for (let i = dayStartIdx; i < spot15m.length; i++) {
-          const a = supertrendFlipAt(spot15m, i);
+          const flipA = supertrendFlipAt(spot15m, i);
+          const a = flipA ?? (env.INCLUDE_BREAKOUTS === "true" ? dayHiLoBreakout(todayCandles, i - dayStartIdx) : null);
           if (!a) continue;
-          const ts = spot15m[i]!.timestamp;
+          const fc = spot15m[i]!;
+          // Range filter applies to flips only (breakout candles are large by nature)
+          if (flipA && dayAtr != null && dayAtr > 0 && (fc.high - fc.low) < 0.8 * dayAtr) continue;
+          const ts = fc.timestamp;
           const candleEnd = new Date(Date.parse(ts) + 15 * 60_000);
           if (!isWithinEntryWindow(candleEnd, this.timeZone)) continue;
           if (!this.limiter.canEmit(altDateKey, symbol, ts)) continue;
@@ -370,7 +442,7 @@ export class SignalEngine {
         return;
       }
       if (!isWithinEntryWindow(now, this.timeZone)) {
-        status.suppressedReason = "Signal qualified but is outside the 09:45–14:30 IST entry window.";
+        status.suppressedReason = "Signal qualified but is outside the 09:45–15:00 IST entry window.";
         return;
       }
       const optionType = optionTypeFor(altAction);
@@ -433,7 +505,7 @@ export class SignalEngine {
       return;
     }
     if (!isWithinEntryWindow(now, this.timeZone)) {
-      status.suppressedReason = "Signal qualified but is outside the 09:45–14:30 IST entry window.";
+      status.suppressedReason = "Signal qualified but is outside the 09:45–15:00 IST entry window.";
       return;
     }
     const optionType = optionTypeFor(decision.action);
@@ -457,6 +529,648 @@ export class SignalEngine {
     this.limiter.markPositionOpen(symbol);
     status.suppressedReason = null;
     void this.notify(signal);
+  }
+
+  /** Nifty 50 stock scan: once per completed 15m candle, ST(14,3) flip -> BUY/SELL alert. */
+  private async maybeStockScan(now: Date): Promise<void> {
+    if (env.STOCK_SIGNALS_ENABLED !== "true" || !this.telegram?.isConfigured || !kiteConfigured()) return;
+    if (!isMarketOpen(now, this.timeZone)) { this.stockScanSlot = -1; return; }
+    const hm = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+    const [hh, mm] = hm.split(":").map(Number);
+    const mins = (hh ?? 0) * 60 + (mm ?? 0);
+    if (mins % 15 < 2) return; // wait ~2min after candle close for data to settle
+    const slot = Math.floor(mins / 15);
+    if (slot === this.stockScanSlot) return;
+    this.stockScanSlot = slot;
+    const todayKey = istDateKey(now, this.timeZone);
+    if (this.stockScanDateKey !== todayKey) { this.stockSeen.clear(); this.stockPaper.clear(); this.stockPaperClosed.length = 0; this.stockScanDateKey = todayKey; this.stockPaperDateKey = todayKey; }
+    void this.scanNifty50Stocks(now).catch(() => {});
+  }
+
+  /** BB20x2.5 breakout scan: secondary signal tier, independent slot, paper-tracked. */
+  private async maybeBBScan(now: Date): Promise<void> {
+    if (!this.telegram?.isConfigured || !kiteConfigured()) return;
+    if (!isMarketOpen(now, this.timeZone)) return;
+    const hm = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+    const [hh, mm] = hm.split(":").map(Number);
+    const mins = (hh ?? 0) * 60 + (mm ?? 0);
+    if (mins % 15 < 2) return;
+    const slot = Math.floor(mins / 15);
+    if (slot === this.stockScanSlot) return; // reuse stock slot to sync
+    const todayKey = istDateKey(now, this.timeZone);
+    if (this.bbPaperDateKey !== todayKey) { this.bbSeen.clear(); this.bbPaper.clear(); this.bbPaperClosed.length = 0; this.bbPaperDateKey = todayKey; }
+    void this.scanBBBreakouts(now).catch(() => {});
+  }
+
+  /** POC scan: volume-based level testing on NIFTY/SENSEX (options + futures). */
+  private async maybePOCScan(now: Date): Promise<void> {
+    if (env.POC_SIGNALS_ENABLED !== "true" || !this.telegram?.isConfigured || !kiteConfigured()) return;
+    if (!isMarketOpen(now, this.timeZone)) return;
+    const hm = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+    const [hh, mm] = hm.split(":").map(Number);
+    const mins = (hh ?? 0) * 60 + (mm ?? 0);
+    if (mins % 15 < 2) return;
+    const slot = Math.floor(mins / 15);
+    if (slot === this.pocScanSlot) return;
+    this.pocScanSlot = slot;
+    const todayKey = istDateKey(now, this.timeZone);
+    if (this.pocScanDateKey !== todayKey) { this.pocSeen.clear(); this.pocPaper.clear(); this.pocPaperClosed.length = 0; this.pocScanDateKey = todayKey; }
+    void this.scanPOCOptions(now).catch(() => {});
+  }
+
+  /** Futures scan: ST+BB on index futures (no theta, direct edge). */
+  private async maybeFuturesScan(now: Date): Promise<void> {
+    if (env.FUTURES_SIGNALS_ENABLED !== "true" || !this.telegram?.isConfigured || !kiteConfigured()) return;
+    if (!isMarketOpen(now, this.timeZone)) return;
+    const hm = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+    const [hh, mm] = hm.split(":").map(Number);
+    const mins = (hh ?? 0) * 60 + (mm ?? 0);
+    if (mins % 15 < 2) return;
+    const slot = Math.floor(mins / 15);
+    if (slot === this.futuresScanSlot) return;
+    this.futuresScanSlot = slot;
+    const todayKey = istDateKey(now, this.timeZone);
+    if (this.futuresScanDateKey !== todayKey) { this.futuresSeen.clear(); this.futuresPaper.clear(); this.futuresPaperClosed.length = 0; this.futuresScanDateKey = todayKey; }
+    void this.scanFutures(now).catch(() => {});
+  }
+
+  private async scanNifty50Stocks(now: Date): Promise<void> {
+    if (!this.telegram) return;
+    const nse = await getInstruments(this.credentials, "NSE");
+    const bySymbol = new Map(nse.filter((i) => i.instrumentType === "EQ").map((i) => [i.tradingsymbol, i]));
+    const from = new Date(now.getTime() - 12 * 86400e3);
+    const flips: { sym: string; action: string; price: number; sl: number; tgt: number }[] = [];
+    for (const sym of NIFTY50) {
+      const inst = bySymbol.get(sym);
+      if (!inst) continue;
+      try {
+        const raw = await fetchHistoricalCandles(this.credentials, inst.instrumentToken, "15minute", from, now, false, this.timeZone);
+        const series = completedCandles(raw.map(toCandle), 15, now);
+        if (series.length < 30) continue;
+        // Price filter: only include stocks below ₹100
+        if (series.at(-1)!.close >= 100) continue;
+        const pt = [...this.stockPaper.values()].find((t) => t.sym === sym && t.status === "OPEN");
+        if (pt) this.updateStockPaper(pt, series);
+        const cur = series.at(-1)!;
+        const end = new Date(Date.parse(cur.timestamp) + 15 * 60_000);
+        if (!isWithinEntryWindow(end, this.timeZone)) continue;
+        const nowSt = supertrend(series, 14, 3);
+        const prevSt = supertrend(series.slice(0, -1), 14, 3);
+        if (!nowSt || !prevSt || nowSt === prevSt) continue;
+        const key = `${sym}:${cur.timestamp}`;
+        if (this.stockSeen.has(key)) continue;
+        this.stockSeen.add(key);
+        const action = nowSt === "BULLISH" ? "BUY" : "SELL";
+        // Equity levels: 1.5xATR(14) stop, 1.5R target (same logic as index signals)
+        const atr14 = atr(series.slice(-60)) ?? 0;
+        const dir = action === "BUY" ? 1 : -1;
+        const stopDist = 1.5 * atr14;
+        flips.push({
+          sym, action, price: cur.close,
+          sl: Number((cur.close - dir * stopDist).toFixed(2)),
+          tgt: Number((cur.close + dir * 1.5 * stopDist).toFixed(2)),
+        });
+        this.stockPaper.set(key, { sym, action, entry: cur.close, sl: Number((cur.close - dir * stopDist).toFixed(2)), tgt: Number((cur.close + dir * 1.5 * stopDist).toFixed(2)), entryTs: cur.timestamp, status: "OPEN", pnlPct: null });
+      } catch {
+        // per-stock failures are non-fatal
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (flips.length) {
+      const hmNow = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+      // Attach nearest liquid option contract per flip (NFO stock options).
+      const nfo = await getInstruments(this.credentials, "NFO");
+      const todayKey = istDateKey(now, this.timeZone);
+      const lines: string[] = [];
+      for (const f of flips) {
+        const optType: OptionType = f.action === "BUY" ? "CE" : "PE";
+        const contracts = nfo
+          .filter((i) => i.exchange === "NFO" && i.name === f.sym && i.instrumentType === optType && i.expiry >= todayKey && i.strike > 0 && i.lotSize > 0)
+          .sort((a, b) => a.expiry.localeCompare(b.expiry));
+        const expiry = contracts[0]?.expiry;
+        const band = f.price * 0.02;
+        const near = expiry
+          ? contracts.filter((c) => c.expiry === expiry && Math.abs(c.strike - f.price) <= band)
+              .sort((a, b) => Math.abs(a.strike - f.price) - Math.abs(b.strike - f.price)).slice(0, 40)
+          : [];
+        if (!near.length) { lines.push(`${f.action} ${f.sym} @${f.price.toFixed(2)} SL ${f.sl} T1 ${f.tgt} — no option chain`); continue; }
+        const quotes = await fetchQuotes(this.credentials, near.map((c) => `NFO:${c.tradingsymbol}`));
+        const candidates: OptionCandidate[] = [];
+        for (const c of near) {
+          const q = quotes[`NFO:${c.tradingsymbol}`];
+          const bid = q?.depth?.buy?.[0]?.price, ask = q?.depth?.sell?.[0]?.price;
+          if (!q || !q.timestamp || !bid || !ask) continue;
+          candidates.push({ exchange: "NFO", tradingsymbol: c.tradingsymbol, instrumentToken: c.instrumentToken, underlying: f.sym as IndexSymbol, optionType: optType, expiry: c.expiry, strike: c.strike, lotSize: c.lotSize, tickSize: c.tickSize, ltp: q.last_price ?? 0, bid, ask, volume: q.volume ?? 0, openInterest: q.oi ?? 0, quoteAsOf: q.timestamp });
+        }
+        const opt = chooseLiquidOption(candidates, { ...OPTION_RULES, underlying: f.sym as IndexSymbol, optionType: optType, spotPrice: f.price, now });
+        lines.push(opt
+          ? `${f.action} ${f.sym} @${f.price.toFixed(2)} SL ${f.sl} T1 ${f.tgt} → ${opt.tradingsymbol} (₹${opt.strike} ${opt.optionType}, exp ${opt.expiry.slice(5)})`
+          : `${f.action} ${f.sym} @${f.price.toFixed(2)} SL ${f.sl} T1 ${f.tgt} — no liquid option`);
+      }
+      await this.telegram.send(`📈 STOCK SIGNALS — ${flips.length} flip(s), scan ~${hmNow} IST\n${lines.join("\n")}\nST(14,3) on 15m | manual execution, verify contract & lot size`);
+    }
+  }
+
+  /** Paper-trade an open stock signal against its SL/T1 levels until exit or EOD. */
+  private updateStockPaper(pt: StockPaperTrade, series: Candle[]): void {
+    const dir = pt.action === "BUY" ? 1 : -1;
+    const after = series.filter((c) => Date.parse(c.timestamp) > Date.parse(pt.entryTs));
+    for (const c of after) {
+      const hitSl = dir === 1 ? c.low <= pt.sl : c.high >= pt.sl;
+      const hitTgt = dir === 1 ? c.high >= pt.tgt : c.low <= pt.tgt;
+      if (hitSl) { pt.status = "LOSS"; pt.exit = pt.sl; pt.pnlPct = (dir * (pt.sl - pt.entry) / pt.entry) * 100; break; }
+      if (hitTgt) { pt.status = "WIN"; pt.exit = pt.tgt; pt.pnlPct = (dir * (pt.tgt - pt.entry) / pt.entry) * 100; break; }
+    }
+    if (pt.status === "OPEN") {
+      const last = series.at(-1)!;
+      const end = new Date(Date.parse(last.timestamp) + 15 * 60_000);
+      const closeMin = getFoCloseTime(end, this.timeZone, false);
+      const hm = end.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+      const [hh, mm] = hm.split(":").map(Number);
+      if ((hh ?? 0) * 60 + (mm ?? 0) >= closeMin) {
+        pt.status = "EOD";
+        pt.exit = last.close;
+        pt.pnlPct = (dir * (last.close - pt.entry) / pt.entry) * 100;
+      }
+    }
+    if (pt.status !== "OPEN" && pt.pnlPct != null && this.telegram) {
+      const icon = pt.status === "WIN" ? "✅" : pt.status === "LOSS" ? "❌" : "⏹";
+      void this.telegram.send(`${icon} STOCK PAPER ${pt.status} ${pt.sym} ${pt.action} @${pt.entry.toFixed(2)} → ${pt.exit!.toFixed(2)} | ${pt.pnlPct >= 0 ? "+" : ""}${pt.pnlPct.toFixed(2)}%`);
+      this.stockPaperClosed.push({ ...pt });
+      for (const [k, v] of this.stockPaper) if (v === pt) this.stockPaper.delete(k);
+    }
+  }
+
+  /** BB20x2.5 breakout scan: secondary signal tier on NIFTY/SENSEX. */
+  private async scanBBBreakouts(now: Date): Promise<void> {
+    if (!this.telegram) return;
+    const from = new Date(now.getTime() - 30 * 86400e3);
+    const signals: { sym: string; action: string; price: number; sl: number; tgt: number }[] = [];
+    for (const symbol of SYMBOLS) {
+      const spotEx = SPOT_EXCHANGE[symbol];
+      const [spotMaster] = await Promise.all([getInstruments(this.credentials, spotEx)]);
+      const index = resolveIndexInstrument(spotMaster, symbol);
+      try {
+        const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "15minute", from, now, false, this.timeZone);
+        const series = completedCandles(raw.map(toCandle), 15, now);
+        if (series.length < 25) continue;
+        const key = `${symbol}:${series.at(-1)!.timestamp}`;
+        if (this.bbSeen.has(key)) continue;
+        const action = bbBreakout20x1_5(series, series.length - 1);
+        if (!action) continue;
+        this.bbSeen.add(key);
+        const last = series.at(-1)!;
+        const atr14 = atr(series.slice(-60)) ?? 0;
+        const dir = action === "BUY_CALL" ? 1 : -1;
+        const stopDist = 1.5 * atr14;
+        signals.push({
+          sym: symbol, action, price: last.close,
+          sl: Number((last.close - dir * stopDist).toFixed(2)),
+          tgt: Number((last.close + dir * 1.5 * stopDist).toFixed(2)),
+        });
+        this.bbPaper.set(key, { sym: symbol, action, entry: last.close, sl: Number((last.close - dir * stopDist).toFixed(2)), tgt: Number((last.close + dir * 1.5 * stopDist).toFixed(2)), entryTs: last.timestamp, status: "OPEN", pnlPct: null });
+      } catch {
+        // non-fatal
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (signals.length) {
+      const hmNow = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+      const lines = signals.map((s) => `${s.action} ${s.sym} @${s.price.toFixed(2)} SL ${s.sl} T1 ${s.tgt}`);
+      await this.telegram.send(`🟡 BB-BREAKOUT — ${signals.length} signal(s), scan ~${hmNow} IST\n${lines.join("\n")}\nBB(20,2.5) band breakout | secondary tier, paper-tracked | verify contract before entry`);
+    }
+    // Update BB paper trades against updated series
+    for (const symbol of SYMBOLS) {
+      const pt = [...this.bbPaper.values()].find((t) => t.sym === symbol && t.status === "OPEN");
+      if (!pt) continue;
+      const spotEx = SPOT_EXCHANGE[symbol];
+      const [spotMaster] = await Promise.all([getInstruments(this.credentials, spotEx)]);
+      const index = resolveIndexInstrument(spotMaster, symbol);
+      try {
+        const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "15minute", from, now, false, this.timeZone);
+        const series = completedCandles(raw.map(toCandle), 15, now);
+        this.updateBBPaper(pt, series);
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+
+  private updateBBPaper(pt: StockPaperTrade, series: Candle[]): void {
+    const dir = pt.action === "BUY_CALL" ? 1 : -1;
+    const after = series.filter((c) => Date.parse(c.timestamp) > Date.parse(pt.entryTs));
+    for (const c of after) {
+      const hitSl = dir === 1 ? c.low <= pt.sl : c.high >= pt.sl;
+      const hitTgt = dir === 1 ? c.high >= pt.tgt : c.low <= pt.tgt;
+      if (hitSl) { pt.status = "LOSS"; pt.exit = pt.sl; pt.pnlPct = (dir * (pt.sl - pt.entry) / pt.entry) * 100; break; }
+      if (hitTgt) { pt.status = "WIN"; pt.exit = pt.tgt; pt.pnlPct = (dir * (pt.tgt - pt.entry) / pt.entry) * 100; break; }
+    }
+    if (pt.status === "OPEN") {
+      const last = series.at(-1)!;
+      const end = new Date(Date.parse(last.timestamp) + 15 * 60_000);
+      const closeMin = getFoCloseTime(end, this.timeZone, false);
+      const hm = end.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+      const [hh, mm] = hm.split(":").map(Number);
+      if ((hh ?? 0) * 60 + (mm ?? 0) >= closeMin) {
+        pt.status = "EOD";
+        pt.exit = last.close;
+        pt.pnlPct = (dir * (last.close - pt.entry) / pt.entry) * 100;
+      }
+    }
+    if (pt.status !== "OPEN" && pt.pnlPct != null && this.telegram) {
+      const icon = pt.status === "WIN" ? "✅" : pt.status === "LOSS" ? "❌" : "⏹";
+      void this.telegram.send(`${icon} BB PAPER ${pt.status} ${pt.sym} ${pt.action} @${pt.entry.toFixed(2)} → ${pt.exit!.toFixed(2)} | ${pt.pnlPct >= 0 ? "+" : ""}${pt.pnlPct.toFixed(2)}%`);
+      this.bbPaperClosed.push({ ...pt });
+      for (const [k, v] of this.bbPaper) if (v === pt) this.bbPaper.delete(k);
+    }
+  }
+
+  /** Swing-break N=8 scan: early-trend tier on NIFTY/SENSEX options, paper-tracked. */
+  private async maybeSwingScan(now: Date): Promise<void> {
+    if (env.SWING_SIGNALS_ENABLED !== "true" || !this.telegram?.isConfigured || !kiteConfigured()) return;
+    if (!isMarketOpen(now, this.timeZone)) return;
+    const hm = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+    const [hh, mm] = hm.split(":").map(Number);
+    const mins = (hh ?? 0) * 60 + (mm ?? 0);
+    if (mins % 15 < 2) return;
+    const slot = Math.floor(mins / 15);
+    if (slot === this.stockScanSlot) return; // reuse stock slot to sync
+    const todayKey = istDateKey(now, this.timeZone);
+    if (this.swingPaperDateKey !== todayKey) { this.swingSeen.clear(); this.swingPaper.clear(); this.swingPaperClosed.length = 0; this.swingPaperDateKey = todayKey; }
+    void this.scanSwingBreaks(now).catch(() => {});
+  }
+
+  private async scanSwingBreaks(now: Date): Promise<void> {
+    if (!this.telegram) return;
+    const from = new Date(now.getTime() - 30 * 86400e3);
+    const signals: { sym: string; action: string; price: number; sl: number; tgt: number }[] = [];
+    for (const symbol of SYMBOLS) {
+      const spotEx = SPOT_EXCHANGE[symbol];
+      const [spotMaster] = await Promise.all([getInstruments(this.credentials, spotEx)]);
+      const index = resolveIndexInstrument(spotMaster, symbol);
+      try {
+        const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "15minute", from, now, false, this.timeZone);
+        const series = completedCandles(raw.map(toCandle), 15, now);
+        if (series.length < 25) continue;
+        const key = `${symbol}:${series.at(-1)!.timestamp}`;
+        if (this.swingSeen.has(key)) continue;
+        // one open swing position per symbol (matches backtest's sequential rule)
+        if ([...this.swingPaper.values()].some((t) => t.sym === symbol && t.status === "OPEN")) continue;
+        const atr14 = atr(series.slice(-60)) ?? 0;
+        if (!(atr14 > 0)) continue;
+        const action = swingBreak8(series, series.length - 1, atr14);
+        if (!action) continue;
+        this.swingSeen.add(key);
+        const last = series.at(-1)!;
+        const dir = action === "BUY_CALL" ? 1 : -1;
+        const stopDist = 1.5 * atr14;
+        signals.push({
+          sym: symbol, action, price: last.close,
+          sl: Number((last.close - dir * stopDist).toFixed(2)),
+          tgt: Number((last.close + dir * 1.5 * stopDist).toFixed(2)),
+        });
+        this.swingPaper.set(key, { sym: symbol, action, entry: last.close, sl: Number((last.close - dir * stopDist).toFixed(2)), tgt: Number((last.close + dir * 1.5 * stopDist).toFixed(2)), entryTs: last.timestamp, status: "OPEN", pnlPct: null });
+      } catch {
+        // non-fatal
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (signals.length) {
+      const hmNow = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+      const lines = signals.map((s) => `${s.action} ${s.sym} @${s.price.toFixed(2)} SL ${s.sl} T1 ${s.tgt}`);
+      await this.telegram.send(`🟠 SWING8 — ${signals.length} signal(s), scan ~${hmNow} IST\n${lines.join("\n")}\nSwing break (8-candle high/low) | early-trend tier, paper-tracked | verify contract before entry`);
+    }
+    // Update swing paper trades
+    for (const symbol of SYMBOLS) {
+      const pt = [...this.swingPaper.values()].find((t) => t.sym === symbol && t.status === "OPEN");
+      if (!pt) continue;
+      const spotEx = SPOT_EXCHANGE[symbol];
+      const [spotMaster] = await Promise.all([getInstruments(this.credentials, spotEx)]);
+      const index = resolveIndexInstrument(spotMaster, symbol);
+      try {
+        const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "15minute", from, now, false, this.timeZone);
+        const series = completedCandles(raw.map(toCandle), 15, now);
+        this.updateSwingPaper(pt, series);
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+
+  private updateSwingPaper(pt: StockPaperTrade, series: Candle[]): void {
+    const dir = pt.action === "BUY_CALL" ? 1 : -1;
+    const after = series.filter((c) => Date.parse(c.timestamp) > Date.parse(pt.entryTs));
+    for (const c of after) {
+      const hitSl = dir === 1 ? c.low <= pt.sl : c.high >= pt.sl;
+      const hitTgt = dir === 1 ? c.high >= pt.tgt : c.low <= pt.tgt;
+      if (hitSl) { pt.status = "LOSS"; pt.exit = pt.sl; pt.pnlPct = (dir * (pt.sl - pt.entry) / pt.entry) * 100; break; }
+      if (hitTgt) { pt.status = "WIN"; pt.exit = pt.tgt; pt.pnlPct = (dir * (pt.tgt - pt.entry) / pt.entry) * 100; break; }
+    }
+    if (pt.status === "OPEN") {
+      const last = series.at(-1)!;
+      const end = new Date(Date.parse(last.timestamp) + 15 * 60_000);
+      const closeMin = getFoCloseTime(end, this.timeZone, false);
+      const hm = end.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+      const [hh, mm] = hm.split(":").map(Number);
+      if ((hh ?? 0) * 60 + (mm ?? 0) >= closeMin) {
+        pt.status = "EOD";
+        pt.exit = last.close;
+        pt.pnlPct = (dir * (last.close - pt.entry) / pt.entry) * 100;
+      }
+    }
+    if (pt.status !== "OPEN" && pt.pnlPct != null && this.telegram) {
+      const icon = pt.status === "WIN" ? "✅" : pt.status === "LOSS" ? "❌" : "⏹";
+      void this.telegram.send(`${icon} SWING PAPER ${pt.status} ${pt.sym} ${pt.action} @${pt.entry.toFixed(2)} → ${pt.exit!.toFixed(2)} | ${pt.pnlPct >= 0 ? "+" : ""}${pt.pnlPct.toFixed(2)}%`);
+      this.swingPaperClosed.push({ ...pt });
+      for (const [k, v] of this.swingPaper) if (v === pt) this.swingPaper.delete(k);
+    }
+  }
+
+  private async scanFutures(now: Date): Promise<void> {
+    if (!this.telegram) return;
+    const from = new Date(now.getTime() - 30 * 86400e3);
+    const signals: { sym: string; action: string; price: number; sl: number; tgt: number }[] = [];
+    for (const symbol of SYMBOLS) {
+      const futEx = FUTURES_EXCHANGE[symbol];
+      const [futMaster] = await Promise.all([getInstruments(this.credentials, futEx)]);
+      const fut = resolveFuturesInstrument(futMaster, symbol, now);
+      try {
+        const raw = await fetchHistoricalCandles(this.credentials, fut.instrumentToken, "15minute", from, now, true, this.timeZone);
+        const series = completedCandles(raw.map(toCandle), 15, now);
+        if (series.length < 25) continue;
+        const atr14 = atr(series.slice(-60)) ?? 0;
+        const key = `${symbol}:${series.at(-1)!.timestamp}`;
+        if (this.futuresSeen.has(key)) continue;
+        // one open futures position per symbol (matches backtest's sequential rule)
+        if ([...this.futuresPaper.values()].some((t) => t.sym === symbol && t.status === "OPEN")) continue;
+        const stAction = stFlipHistWithRange({ atr14 }, series, series.length - 1);
+        const bbAction = bbBreakout20x1_5(series, series.length - 1);
+        const swingAction = swingBreak8(series, series.length - 1, atr14);
+        const action = stAction ?? bbAction ?? swingAction;
+        if (!action) continue;
+        this.futuresSeen.add(key);
+        const last = series.at(-1)!;
+        const dir = action === "BUY_CALL" ? 1 : -1;
+        const stopDist = 1.5 * atr14;
+        signals.push({
+          sym: symbol, action, price: last.close,
+          sl: Number((last.close - dir * stopDist).toFixed(2)),
+          tgt: Number((last.close + dir * 1.5 * stopDist).toFixed(2)),
+        });
+        this.futuresPaper.set(key, { sym: symbol, action, entry: last.close, sl: Number((last.close - dir * stopDist).toFixed(2)), tgt: Number((last.close + dir * 1.5 * stopDist).toFixed(2)), entryTs: last.timestamp, status: "OPEN", pnlPct: null });
+      } catch {
+        // non-fatal
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (signals.length) {
+      const hmNow = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+      const lines = signals.map((s) => `${s.action} ${s.sym} FUT @${s.price.toFixed(2)} SL ${s.sl} T1 ${s.tgt}`);
+      await this.telegram.send(`🔵 FUTURES — ${signals.length} signal(s), scan ~${hmNow} IST\n${lines.join("\n")}\nST+BB+SWING8 on futures | no theta | paper-tracked | verify lot size before entry`);
+    }
+    // Update futures paper trades
+    for (const symbol of SYMBOLS) {
+      const pt = [...this.futuresPaper.values()].find((t) => t.sym === symbol && t.status === "OPEN");
+      if (!pt) continue;
+      const futEx = FUTURES_EXCHANGE[symbol];
+      const [futMaster] = await Promise.all([getInstruments(this.credentials, futEx)]);
+      const fut = resolveFuturesInstrument(futMaster, symbol, now);
+      try {
+        const raw = await fetchHistoricalCandles(this.credentials, fut.instrumentToken, "15minute", from, now, true, this.timeZone);
+        const series = completedCandles(raw.map(toCandle), 15, now);
+        this.updateFuturesPaper(pt, series);
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+
+  private async scanPOC(now: Date): Promise<void> {
+    if (!this.telegram) return;
+    const from = new Date(now.getTime() - 30 * 86400e3);
+    const signals: { sym: string; action: string; price: number; sl: number; tgt: number; poc: number }[] = [];
+    for (const symbol of SYMBOLS) {
+      const spotEx = SPOT_EXCHANGE[symbol];
+      const [spotMaster] = await Promise.all([getInstruments(this.credentials, spotEx)]);
+      const index = resolveIndexInstrument(spotMaster, symbol);
+      try {
+        const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "15minute", from, now, false, this.timeZone);
+        const series = completedCandles(raw.map(toCandle), 15, now);
+        if (series.length < 25) continue;
+        const atr14 = atr(series.slice(-60)) ?? 0;
+        const key = `${symbol}:${series.at(-1)!.timestamp}`;
+        if (this.pocSeen.has(key)) continue;
+        const todayPool = sessionCandlesToday(series, now, this.timeZone);
+        const action = pocSignal(series, series.length - 1, atr14, todayPool);
+        if (!action) continue;
+        this.pocSeen.add(key);
+        const last = series.at(-1)!;
+        const dir = action === "BUY_CALL" ? 1 : -1;
+        const stopDist = 1.5 * atr14;
+        const poc = approximatePOC(todayPool, 10);
+        signals.push({
+          sym: symbol, action, price: last.close, poc,
+          sl: Number((last.close - dir * stopDist).toFixed(2)),
+          tgt: Number((last.close + dir * 1.5 * stopDist).toFixed(2)),
+        });
+        this.pocPaper.set(key, { sym: symbol, action, entry: last.close, sl: Number((last.close - dir * stopDist).toFixed(2)), tgt: Number((last.close + dir * 1.5 * stopDist).toFixed(2)), entryTs: last.timestamp, status: "OPEN", pnlPct: null });
+      } catch {
+        // non-fatal
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (signals.length) {
+      const hmNow = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+      const lines = signals.map((s) => `${s.action} ${s.sym} POC @${s.price.toFixed(2)} POC=${s.poc.toFixed(0)} SL ${s.sl} T1 ${s.tgt}`);
+      await this.telegram.send(`🟣 POC — ${signals.length} signal(s), scan ~${hmNow} IST\n${lines.join("\n")}\nPOC volume level test | paper-tracked | verify lot size before entry`);
+    }
+    // Update POC paper trades
+    for (const symbol of SYMBOLS) {
+      const pt = [...this.pocPaper.values()].find((t) => t.sym === symbol && t.status === "OPEN");
+      if (!pt) continue;
+      const spotEx = SPOT_EXCHANGE[symbol];
+      const [spotMaster] = await Promise.all([getInstruments(this.credentials, spotEx)]);
+      const index = resolveIndexInstrument(spotMaster, symbol);
+      try {
+        const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "15minute", from, now, false, this.timeZone);
+        const series = completedCandles(raw.map(toCandle), 15, now);
+        this.updatePOCPaper(pt, series);
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+
+  private async scanPOCOptions(now: Date): Promise<void> {
+    if (!this.telegram) return;
+    const from = new Date(now.getTime() - 30 * 86400e3);
+    const signals: { sym: string; action: string; price: number; sl: number; tgt: number; poc: number }[] = [];
+    for (const symbol of SYMBOLS) {
+      const spotEx = SPOT_EXCHANGE[symbol];
+      const [spotMaster] = await Promise.all([getInstruments(this.credentials, spotEx)]);
+      const index = resolveIndexInstrument(spotMaster, symbol);
+      try {
+        const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "15minute", from, now, false, this.timeZone);
+        const series = completedCandles(raw.map(toCandle), 15, now);
+        if (series.length < 25) continue;
+        const atr14 = atr(series.slice(-60)) ?? 0;
+        const key = `${symbol}:${series.at(-1)!.timestamp}`;
+        if (this.pocSeen.has(key)) continue;
+        const todayPool = sessionCandlesToday(series, now, this.timeZone);
+        const action = pocSignal(series, series.length - 1, atr14, todayPool);
+        if (!action) continue;
+        this.pocSeen.add(key);
+        const last = series.at(-1)!;
+        const dir = action === "BUY_CALL" ? 1 : -1;
+        const stopDist = 1.5 * atr14;
+        const poc = approximatePOC(todayPool, 10);
+        signals.push({
+          sym: symbol, action, price: last.close, poc,
+          sl: Number((last.close - dir * stopDist).toFixed(2)),
+          tgt: Number((last.close + dir * 1.5 * stopDist).toFixed(2)),
+        });
+        this.pocPaper.set(key, { sym: symbol, action, entry: last.close, sl: Number((last.close - dir * stopDist).toFixed(2)), tgt: Number((last.close + dir * 1.5 * stopDist).toFixed(2)), entryTs: last.timestamp, status: "OPEN", pnlPct: null });
+      } catch {
+        // non-fatal
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (signals.length) {
+      const hmNow = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+      const lines = signals.map((s) => `${s.action} ${s.sym} POC @${s.price.toFixed(2)} POC=${s.poc.toFixed(0)} SL ${s.sl} T1 ${s.tgt}`);
+      await this.telegram.send(`🟣 POC OPTIONS — ${signals.length} signal(s), scan ~${hmNow} IST\n${lines.join("\n")}\nPOC volume level test | paper-tracked | verify lot size before entry`);
+    }
+    // Update POC paper trades
+    for (const symbol of SYMBOLS) {
+      const pt = [...this.pocPaper.values()].find((t) => t.sym === symbol && t.status === "OPEN");
+      if (!pt) continue;
+      const spotEx = SPOT_EXCHANGE[symbol];
+      const [spotMaster] = await Promise.all([getInstruments(this.credentials, spotEx)]);
+      const index = resolveIndexInstrument(spotMaster, symbol);
+      try {
+        const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "15minute", from, now, false, this.timeZone);
+        const series = completedCandles(raw.map(toCandle), 15, now);
+        this.updatePOCPaper(pt, series);
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+
+  private updateFuturesPaper(pt: StockPaperTrade, series: Candle[]): void {
+    const dir = pt.action === "BUY_CALL" ? 1 : -1;
+    const after = series.filter((c) => Date.parse(c.timestamp) > Date.parse(pt.entryTs));
+    for (const c of after) {
+      const hitSl = dir === 1 ? c.low <= pt.sl : c.high >= pt.sl;
+      const hitTgt = dir === 1 ? c.high >= pt.tgt : c.low <= pt.tgt;
+      if (hitSl) { pt.status = "LOSS"; pt.exit = pt.sl; pt.pnlPct = (dir * (pt.sl - pt.entry) / pt.entry) * 100; break; }
+      if (hitTgt) { pt.status = "WIN"; pt.exit = pt.tgt; pt.pnlPct = (dir * (pt.tgt - pt.entry) / pt.entry) * 100; break; }
+    }
+    if (pt.status === "OPEN") {
+      const last = series.at(-1)!;
+      const end = new Date(Date.parse(last.timestamp) + 15 * 60_000);
+      const isExpiryDay = isFoExpiryDay(end, this.timeZone, pt.sym as "NIFTY" | "SENSEX");
+      const closeMin = getFoCloseTime(end, this.timeZone, isExpiryDay);
+      const hm = end.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+      const [hh, mm] = hm.split(":").map(Number);
+      if ((hh ?? 0) * 60 + (mm ?? 0) >= closeMin) {
+        pt.status = "EOD";
+        pt.exit = last.close;
+        pt.pnlPct = (dir * (last.close - pt.entry) / pt.entry) * 100;
+      }
+    }
+    if (pt.status !== "OPEN" && pt.pnlPct != null && this.telegram) {
+      const icon = pt.status === "WIN" ? "✅" : pt.status === "LOSS" ? "❌" : "⏹";
+      void this.telegram.send(`${icon} FUTURES PAPER ${pt.status} ${pt.sym} ${pt.action} @${pt.entry.toFixed(2)} → ${pt.exit!.toFixed(2)} | ${pt.pnlPct >= 0 ? "+" : ""}${pt.pnlPct.toFixed(2)}%`);
+      this.futuresPaperClosed.push({ ...pt });
+      for (const [k, v] of this.futuresPaper) if (v === pt) this.futuresPaper.delete(k);
+    }
+  }
+
+  private updatePOCPaper(pt: StockPaperTrade, series: Candle[]): void {
+    const dir = pt.action === "BUY_CALL" ? 1 : -1;
+    const after = series.filter((c) => Date.parse(c.timestamp) > Date.parse(pt.entryTs));
+    for (const c of after) {
+      const hitSl = dir === 1 ? c.low <= pt.sl : c.high >= pt.sl;
+      const hitTgt = dir === 1 ? c.high >= pt.tgt : c.low <= pt.tgt;
+      if (hitSl) { pt.status = "LOSS"; pt.exit = pt.sl; pt.pnlPct = (dir * (pt.sl - pt.entry) / pt.entry) * 100; break; }
+      if (hitTgt) { pt.status = "WIN"; pt.exit = pt.tgt; pt.pnlPct = (dir * (pt.tgt - pt.entry) / pt.entry) * 100; break; }
+    }
+    if (pt.status === "OPEN") {
+      const last = series.at(-1)!;
+      const end = new Date(Date.parse(last.timestamp) + 15 * 60_000);
+      const closeMin = getFoCloseTime(end, this.timeZone, false);
+      const hm = end.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+      const [hh, mm] = hm.split(":").map(Number);
+      if ((hh ?? 0) * 60 + (mm ?? 0) >= closeMin) {
+        pt.status = "EOD";
+        pt.exit = last.close;
+        pt.pnlPct = (dir * (last.close - pt.entry) / pt.entry) * 100;
+      }
+    }
+    if (pt.status !== "OPEN" && pt.pnlPct != null && this.telegram) {
+      const icon = pt.status === "WIN" ? "✅" : pt.status === "LOSS" ? "❌" : "⏹";
+      void this.telegram.send(`${icon} POC PAPER ${pt.status} ${pt.sym} ${pt.action} @${pt.entry.toFixed(2)} → ${pt.exit!.toFixed(2)} | ${pt.pnlPct >= 0 ? "+" : ""}${pt.pnlPct.toFixed(2)}%`);
+      this.pocPaperClosed.push({ ...pt });
+      for (const [k, v] of this.pocPaper) if (v === pt) this.pocPaper.delete(k);
+    }
+  }
+
+  /** Pre-market brief: once daily in the 09:00–09:20 IST window, before the open. */
+  private async maybePreMarketBrief(now: Date): Promise<void> {
+    if (!this.telegram?.isConfigured || !kiteConfigured()) return;
+    const hm = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+    const [hh, mm] = hm.split(":").map(Number);
+    const mins = (hh ?? 0) * 60 + (mm ?? 0);
+    if (mins < 9 * 60 || mins > 9 * 60 + 20) return;
+    const todayKey = istDateKey(now, this.timeZone);
+    if (this.lastPreMarketKey === todayKey) return;
+    this.lastPreMarketKey = todayKey;
+    try {
+      await this.sendPreMarketBrief(now);
+    } catch {
+      // non-fatal; will not retry today
+    }
+  }
+
+  private async sendPreMarketBrief(now: Date): Promise<void> {
+    if (!this.telegram) return;
+    const todayKey = istDateKey(now, this.timeZone);
+    const dayKeyOf = (c: Candle) => istDateKey(new Date(Date.parse(c.timestamp) + 15 * 60_000), this.timeZone);
+    const lines: string[] = [`🌅 Pre-market brief — ${hm(now)} IST`];
+
+    function hm(d: Date): string {
+      return d.toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hour12: false });
+    }
+
+    for (const symbol of SYMBOLS) {
+      const [spotMaster] = await Promise.all([getInstruments(this.credentials, SPOT_EXCHANGE[symbol])]);
+      const index = resolveIndexInstrument(spotMaster, symbol);
+      const from = new Date(now.getTime() - 15 * 86400e3);
+      const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "15minute", from, now, false, this.timeZone);
+      const spot = completedCandles(raw.map(toCandle), 15, now);
+      const byDay = new Map<string, Candle[]>();
+      for (const c of spot) {
+        const k = dayKeyOf(c);
+        const arr = byDay.get(k) ?? [];
+        arr.push(c);
+        byDay.set(k, arr);
+      }
+      const days = [...byDay.keys()].sort().filter((k) => k !== todayKey);
+      if (days.length < 2) continue;
+      const prev = byDay.get(days.at(-1)!)!;
+      const pOpen = prev[0]!.open, pHigh = Math.max(...prev.map((c) => c.high));
+      const pLow = Math.min(...prev.map((c) => c.low)), pClose = prev.at(-1)!.close;
+      const pRet = pOpen > 0 ? ((pClose - pOpen) / pOpen) * 100 : 0;
+      const last5 = days.slice(-5).map((k) => byDay.get(k)!);
+      const r5 = Math.max(...last5.map((cs) => Math.max(...cs.map((c) => c.high))));
+      const s5 = Math.min(...last5.map((cs) => Math.min(...cs.map((c) => c.low))));
+      const closes = last5.map((cs) => cs.at(-1)!.close);
+      const upDays = closes.filter((c, i) => i > 0 && c > closes[i - 1]!).length;
+      lines.push(`${symbol} prev ${days.at(-1)}: O ${pOpen.toFixed(0)} H ${pHigh.toFixed(0)} L ${pLow.toFixed(0)} C ${pClose.toFixed(0)} (${pRet >= 0 ? "+" : ""}${pRet.toFixed(2)}%) | 5d ${upDays}up/${5 - upDays}down | levels R ${r5.toFixed(0)} / S ${s5.toFixed(0)}`);
+    }
+    lines.push("Watch: gap vs prev close at 09:15 open; signals on 15m Supertrend flips, entries 09:45–15:00 IST.");
+    await this.telegram.send(lines.join("\n"));
   }
 
   /** Hourly market-trend brief to Telegram during market hours. */
@@ -520,7 +1234,7 @@ export class SignalEngine {
     const allBull = biases.length > 0 && biases.every((b) => b === "bullish");
     const allBear = biases.length > 0 && biases.every((b) => b === "bearish");
     lines.push(`Trend read: ${allBull ? "bullish — price above VWAP with bullish Supertrend" : allBear ? "bearish — price below VWAP with bearish Supertrend" : "mixed/chop — no clear trend agreement"}`);
-    lines.push("Signals fire only on 15m Supertrend flips, 09:45–14:30 IST. Price/volume data only — no news feed.");
+    lines.push("Signals fire only on 15m Supertrend flips, 09:45–15:00 IST. Price/volume data only — no news feed.");
     await this.telegram.send(lines.join("\n"));
   }
 
@@ -674,9 +1388,10 @@ export class SignalEngine {
       dailyLossLimitPercent: env.MAX_DAILY_LOSS_PERCENT,
     };
     const capitalConfigured = env.TRADING_CAPITAL_INR > 0 && env.TRADING_CAPITAL_INR < env.MAX_CAPITAL_INR;
+    const ignoreRiskBudget = env.IGNORE_RISK_BUDGET === "true";
     let affordableLots = 1;
     let riskPerLotInr = (entryLimitPrice - premiumStop) * option.lotSize + ESTIMATED_COSTS_PER_LOT_INR + entryLimitPrice * option.lotSize * SLIPPAGE_BUFFER_PCT;
-    if (capitalConfigured) {
+    if (capitalConfigured && !ignoreRiskBudget) {
       const risk = calculateAffordableLots({
         capitalInr: env.TRADING_CAPITAL_INR,
         premiumEntry: entryLimitPrice,
@@ -703,7 +1418,7 @@ export class SignalEngine {
       status: "CANDIDATE",
       regime: decision.regime,
       score: decision.score,
-      reasons: [...decision.reasons, `Futures contract: ${futuresInstrument.tradingsymbol} (expiry ${futuresInstrument.expiry})`, "Premium stop/target are approximations (configured delta proxy; no verified Greeks) — verify manually."],
+      reasons: [...decision.reasons, `Futures contract: ${futuresInstrument.tradingsymbol} (expiry ${futuresInstrument.expiry})`, ...(ignoreRiskBudget ? ["Risk budget check bypassed (IGNORE_RISK_BUDGET=true) — verify you can afford 1 lot before entering."] : []), "Premium stop/target are approximations (configured delta proxy; no verified Greeks) — verify manually."],
       rejectedReasons: decision.rejectedReasons,
       candleTimestamp: indicators.candleTimestamp,
       createdAt: now.toISOString(),

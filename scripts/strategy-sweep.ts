@@ -138,6 +138,77 @@ function stFlip(dayCandles: Candle[], evalIdx: number, period = 7, mult = 2): Ac
   return now === "BULLISH" ? "BUY_CALL" : "BUY_PUT";
 }
 
+// ---- chart-pattern rules (all causal, day candles only) ----
+// Reclaim of previous day's close: close crosses back above/below it
+function prevCloseCross(d: DayData, i: number): Action {
+  if (i < 1) return null;
+  const prev = d.candles[i - 1]!.close, cur = d.candles[i]!.close;
+  if (prev <= d.prevDayClose && cur > d.prevDayClose) return "BUY_CALL";
+  if (prev >= d.prevDayClose && cur < d.prevDayClose) return "BUY_PUT";
+  return null;
+}
+// After an extreme prev day (>1% move), reclaim/loss of prev-day midpoint
+function midReclaim(d: DayData, i: number): Action {
+  const mid = (d.prevDayHigh + d.prevDayLow) / 2;
+  if (!(mid > 0) || i < 1) return null;
+  const prev = d.candles[i - 1]!.close, cur = d.candles[i]!.close;
+  if (d.prevDayRetPct < -0.01 && prev <= mid && cur > mid) return "BUY_CALL";
+  if (d.prevDayRetPct > 0.01 && prev >= mid && cur < mid) return "BUY_PUT";
+  return null;
+}
+// Bullish/bearish engulfing candle vs previous candle
+function engulf(d: DayData, i: number): Action {
+  if (i < 1) return null;
+  const p = d.candles[i - 1]!, c = d.candles[i]!;
+  if (p.close < p.open && c.close > c.open && c.open <= p.close && c.close >= p.open) return "BUY_CALL";
+  if (p.close > p.open && c.close < c.open && c.open >= p.close && c.close <= p.open) return "BUY_PUT";
+  return null;
+}
+// Inside bar followed by break of mother bar extreme
+function insideBarBreak(d: DayData, i: number): Action {
+  if (i < 2) return null;
+  const mother = d.candles[i - 2]!, ib = d.candles[i - 1]!, cur = d.candles[i]!;
+  if (!(ib.high <= mother.high && ib.low >= mother.low)) return null;
+  if (cur.close > mother.high) return "BUY_CALL";
+  if (cur.close < mother.low) return "BUY_PUT";
+  return null;
+}
+
+// ---- hourly breakout rules ----
+// Aggregate 15m candles into completed hours; evaluate only on hour boundaries (i%4==3)
+function hourCandles(cs: Candle[], upToIdx: number): Candle[] {
+  const out: Candle[] = [];
+  for (let h = 0; h + 4 <= upToIdx + 1 && h + 4 <= cs.length; h += 4) {
+    const g = cs.slice(h, h + 4);
+    if (g.length < 4) break;
+    out.push({ timestamp: g[0]!.timestamp, open: g[0]!.open, high: Math.max(...g.map((c) => c.high)), low: Math.min(...g.map((c) => c.low)), close: g[3]!.close, volume: g.reduce((s, c) => s + c.volume, 0), complete: true });
+  }
+  return out;
+}
+// Previous day's high/low breakout on hourly close
+function pdhPdlBreakout(d: DayData, i: number): Action {
+  if (i % 4 !== 3 || i < 4) return null;
+  const hours = hourCandles(d.candles, i);
+  if (hours.length < 2) return null;
+  const cur = hours.at(-1)!, prev = hours.at(-2)!;
+  if (prev.close <= d.prevDayHigh && cur.close > d.prevDayHigh) return "BUY_CALL";
+  if (prev.close >= d.prevDayLow && cur.close < d.prevDayLow) return "BUY_PUT";
+  return null;
+}
+// Developing day high/low breakout on hourly close (first break of running extreme)
+function dayHiLoBreakout(d: DayData, i: number): Action {
+  if (i % 4 !== 3 || i < 8) return null;
+  const prior = d.candles.slice(0, i - 3); // candles before current hour
+  if (!prior.length) return null;
+  const runHi = Math.max(...prior.map((c) => c.high));
+  const runLo = Math.min(...prior.map((c) => c.low));
+  const curHourClose = d.candles[i]!.close;
+  const prevHourClose = d.candles[i - 4]!.close;
+  if (prevHourClose <= runHi && curHourClose > runHi) return "BUY_CALL";
+  if (prevHourClose >= runLo && curHourClose < runLo) return "BUY_PUT";
+  return null;
+}
+
 // Supertrend flip computed on trailing history + day candles (matches chart Supertrend)
 function stFlipHist(d: DayData, i: number, period = 10, mult = 3): Action {
   if (i < 1) return null;
@@ -145,6 +216,57 @@ function stFlipHist(d: DayData, i: number, period = 10, mult = 3): Action {
   const prev = supertrend([...d.prior15, ...d.candles.slice(0, i)], period, mult);
   if (!now || !prev || now === prev) return null;
   return now === "BULLISH" ? "BUY_CALL" : "BUY_PUT";
+}
+
+// MA(21/50) alignment and cross computed on trailing history + day candles
+function maAlignHist(d: DayData, i: number, fast = 21, slow = 50): "bull" | "bear" | null {
+  const closes = [...d.prior15, ...d.candles.slice(0, i + 1)].map((c) => c.close);
+  const f = ema(closes, fast), s = ema(closes, slow);
+  if (f == null || s == null) return null;
+  return f > s ? "bull" : "bear";
+}
+function maCrossHist(d: DayData, i: number, fast = 21, slow = 50): Action {
+  const nowCloses = [...d.prior15, ...d.candles.slice(0, i + 1)].map((c) => c.close);
+  const prevCloses = [...d.prior15, ...d.candles.slice(0, i)].map((c) => c.close);
+  const f = ema(nowCloses, fast), fp = ema(prevCloses, fast);
+  const s = ema(nowCloses, slow), sp = ema(prevCloses, slow);
+  if (f == null || fp == null || s == null || sp == null) return null;
+  if (fp <= sp && f > s) return "BUY_CALL";
+  if (fp >= sp && f < s) return "BUY_PUT";
+  return null;
+}
+function stDirHist(d: DayData, i: number, period = 14, mult = 3): "BULLISH" | "BEARISH" | null {
+  return supertrend([...d.prior15, ...d.candles.slice(0, i + 1)], period, mult);
+}
+
+// Bollinger bands on trailing history + day candles (proper warmup)
+function bbHist(d: DayData, i: number, period = 20, dev = 2) {
+  const nowCloses = [...d.prior15, ...d.candles.slice(0, i + 1)].map((c) => c.close);
+  const prevCloses = [...d.prior15, ...d.candles.slice(0, i)].map((c) => c.close);
+  return {
+    now: bollinger(nowCloses, period, dev),
+    prev: bollinger(prevCloses, period, dev),
+    cur: d.candles[i]!.close,
+    prevClose: i > 0 ? d.candles[i - 1]!.close : null,
+  };
+}
+// Band breakout: close crosses outside upper/lower band -> continuation
+function bbBreakout(d: DayData, i: number, period = 20, dev = 2): Action {
+  if (i < 1) return null;
+  const b = bbHist(d, i, period, dev);
+  if (!b.now || !b.prev || b.prevClose == null) return null;
+  if (b.prevClose <= b.prev.upper && b.cur > b.now.upper) return "BUY_CALL";
+  if (b.prevClose >= b.prev.lower && b.cur < b.now.lower) return "BUY_PUT";
+  return null;
+}
+// Band fade: close outside band -> trade back toward middle
+function bbFadeHist(d: DayData, i: number, period = 20, dev = 2): Action {
+  if (i < 1) return null;
+  const b = bbHist(d, i, period, dev);
+  if (!b.now) return null;
+  if (b.cur > b.now.upper) return "BUY_PUT";
+  if (b.cur < b.now.lower) return "BUY_CALL";
+  return null;
 }
 
 // outcome with explicit target price (gap-fill) instead of R-multiple
@@ -253,6 +375,12 @@ const STRATEGIES: Strat[] = [
   ["ST10x3-HIST+1h", (d, i) => { const a = stFlipHist(d, i, 10, 3); return a && d.trends[i] === (a === "BUY_CALL" ? "bull" : "bear") ? a : null; }],
   ["ST7x2-HIST-flip", (d, i) => stFlipHist(d, i, 7, 2)],
   ["ST14x3-HIST-flip", (d, i) => stFlipHist(d, i, 14, 3)],
+  ["ST10x3-HIST+MA21x50", (d, i) => { const a = stFlipHist(d, i, 10, 3); if (!a) return null;
+    const al = maAlignHist(d, i); return al && al === (a === "BUY_CALL" ? "bull" : "bear") ? a : null; }],
+  ["ST14x3HIST+MA21x50", (d, i) => { const a = stFlipHist(d, i, 14, 3); if (!a) return null;
+    const al = maAlignHist(d, i); return al && al === (a === "BUY_CALL" ? "bull" : "bear") ? a : null; }],
+  ["MA21x50xST-HIST", (d, i) => { const a = maCrossHist(d, i); if (!a) return null;
+    const st = stDirHist(d, i); return st && (a === "BUY_CALL") === (st === "BULLISH") ? a : null; }],
   // ---- regime filter: |prevDayRetPct| > 0.4% = trending regime, <= = chop ----
   ["GF-fill+trendRegime", (d, i) => Math.abs(d.prevDayRetPct) > 0.004 ? gapFade(d.candles, d.prevDayClose, i, 0.004) : null, "prevclose"],
   ["GF-fill+chopRegime", (d, i) => Math.abs(d.prevDayRetPct) <= 0.004 ? gapFade(d.candles, d.prevDayClose, i, 0.004) : null, "prevclose"],
@@ -277,6 +405,46 @@ const STRATEGIES: Strat[] = [
     return late && !calm ? vwapReclaim(d.candles, i, d.futVwap) : null;
   }, "comboauto"],
   ["Combo-gap+vwap", (d, i) => gapFade(d.candles, d.prevDayClose, i, 0.004) ?? vwapReclaim(d.candles, i, d.futVwap), "comboauto"],
+  // ---- chart patterns ----
+  ["PrevCloseCross", (d, i) => prevCloseCross(d, i)],
+  ["PrevCloseCross+gapday", (d, i) => { const open = d.candles[0]!.open; const isGap = Math.abs((open - d.prevDayClose) / d.prevDayClose) > 0.004; return isGap ? prevCloseCross(d, i) : null; }],
+  ["MidReclaim-extremeDay", (d, i) => midReclaim(d, i)],
+  ["Engulf15m", (d, i) => engulf(d, i)],
+  ["InsideBarBreak", (d, i) => insideBarBreak(d, i)],
+  // ---- hourly breakouts ----
+  ["PDH-PDL-1h", (d, i) => pdhPdlBreakout(d, i)],
+  ["DayHiLo-1h", (d, i) => dayHiLoBreakout(d, i)],
+  ["DayHiLo-1h+vol>=1.2", (d, i) => { const a = dayHiLoBreakout(d, i); return a && d.relVols[i]! >= 1.2 ? a : null; }],
+  ["DayHiLo-1h+1htrend", (d, i) => { const a = dayHiLoBreakout(d, i); return a && d.trends[i] === (a === "BUY_CALL" ? "bull" : "bear") ? a : null; }],
+  ["DayHiLo-1h+vol+1h", (d, i) => { const a = dayHiLoBreakout(d, i); return a && d.relVols[i]! >= 1.2 && d.trends[i] === (a === "BUY_CALL" ? "bull" : "bear") ? a : null; }],
+  ["DayHiLo-1h+late>=11:00", (d, i) => { const a = dayHiLoBreakout(d, i); if (!a) return null;
+    const end = new Date(Date.parse(d.candles[i]!.timestamp) + 15 * 60_000);
+    const hm = end.toLocaleTimeString("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hour12: false });
+    const [hh, mm] = hm.split(":").map(Number); return ((hh ?? 0) * 60 + (mm ?? 0)) >= 11 * 60 ? a : null; }],
+  // ---- Bollinger Bands (history-warmed) ----
+  ["BB20x2-breakout", (d, i) => bbBreakout(d, i, 20, 2)],
+  ["BB20x2-fade-HIST", (d, i) => bbFadeHist(d, i, 20, 2)],
+  ["BB20x2.5-breakout", (d, i) => bbBreakout(d, i, 20, 2.5)],
+  ["BB20x1.5-breakout", (d, i) => bbBreakout(d, i, 20, 1.5)],
+  ["BB20x2-breakout+1h", (d, i) => { const a = bbBreakout(d, i, 20, 2); return a && d.trends[i] === (a === "BUY_CALL" ? "bull" : "bear") ? a : null; }],
+  ["BB20x2-breakout+vol>=1.2", (d, i) => { const a = bbBreakout(d, i, 20, 2); return a && d.relVols[i]! >= 1.2 ? a : null; }],
+  ["BB20x2-breakout+1h+vol", (d, i) => { const a = bbBreakout(d, i, 20, 2); return a && d.trends[i] === (a === "BUY_CALL" ? "bull" : "bear") && d.relVols[i]! >= 1.2 ? a : null; }],
+  ["BB20x2-fade-HIST+1h", (d, i) => { const a = bbFadeHist(d, i, 20, 2); return a && d.trends[i] === (a === "BUY_CALL" ? "bull" : "bear") ? a : null; }],
+  ["BB10x2-breakout", (d, i) => bbBreakout(d, i, 10, 2)],
+  ["BB10x2.5-breakout", (d, i) => bbBreakout(d, i, 10, 2.5)],
+  ["BB30x2-breakout", (d, i) => bbBreakout(d, i, 30, 2)],
+  ["BB30x2.5-breakout", (d, i) => bbBreakout(d, i, 30, 2.5)],
+  ["BB20x3-breakout", (d, i) => bbBreakout(d, i, 20, 3)],
+  ["BB20x2.5-breakout+1h", (d, i) => { const a = bbBreakout(d, i, 20, 2.5); return a && d.trends[i] === (a === "BUY_CALL" ? "bull" : "bear") ? a : null; }],
+  ["BB20x2.5-breakout+vol", (d, i) => { const a = bbBreakout(d, i, 20, 2.5); return a && d.relVols[i]! >= 1.2 ? a : null; }],
+  ["BB20x2.5-fade-HIST", (d, i) => bbFadeHist(d, i, 20, 2.5)],
+  // ---- trend-catch union: first of gap-follow / day-hi-lo break / BB break ----
+  ["TrendCatch-union", (d, i) => gapFollow(d.candles, d.prevDayClose, i, 0.004)
+    ?? (i % 4 === 3 ? dayHiLoBreakout(d, i) : null)
+    ?? bbBreakout(d, i, 20, 2)],
+  ["TrendCatch-union+ST14x3", (d, i) => stFlipHist(d, i, 14, 3) ?? gapFollow(d.candles, d.prevDayClose, i, 0.004)
+    ?? (i % 4 === 3 ? dayHiLoBreakout(d, i) : null)
+    ?? bbBreakout(d, i, 20, 2)],
 ];
 
 const days: DayData[] = [];
@@ -345,6 +513,13 @@ for (const symbol of ["NIFTY", "SENSEX"] as const) {
 console.log(`Trading days loaded: ${days.length}`);
 
 const only = process.argv[3];
+const early930 = process.argv[4] === "early930";
+const earlyOK = (end: Date) => {
+  const hm = end.toLocaleTimeString("en-GB", { timeZone: TZ, hour: "2-digit", minute: "2-digit", hour12: false });
+  const [hh, mm] = hm.split(":").map(Number);
+  const mins = (hh ?? 0) * 60 + (mm ?? 0);
+  return mins >= 9 * 60 + 30 && mins < 15 * 60;
+};
 for (const [name, fn, exitMode] of STRATEGIES) {
   if (only && !name.toLowerCase().includes(only.toLowerCase())) continue;
   let w = 0, l = 0, e = 0, pts = 0, signals = 0, mfes = 0;
@@ -356,7 +531,7 @@ for (const [name, fn, exitMode] of STRATEGIES) {
     if (openDays.has(posKey)) continue; // one open position per symbol-day
     for (let i = 0; i < d.candles.length; i++) {
       const end = candleEnd(d.candles[i]!);
-      if (!isMarketOpen(end, TZ) || !isWithinEntryWindow(end, TZ)) continue;
+      if (!isMarketOpen(end, TZ) || !(early930 ? earlyOK(end) : isWithinEntryWindow(end, TZ))) continue;
       // only evaluate once per candle; dedupe via "already signaled today" set
       const action = fn(d, i);
       if (!action) continue;

@@ -1,4 +1,4 @@
-import { supertrend } from "../indicators/indicators.js";
+import { supertrend, bollinger } from "../indicators/indicators.js";
 import type { Candle } from "../domain/types.js";
 
 export type AltAction = "BUY_CALL" | "BUY_PUT" | null;
@@ -18,6 +18,128 @@ export function supertrendFlipAt(series: Candle[], idx: number): AltAction {
   const prevSt = supertrend(series.slice(0, idx), 14, 3);
   if (!nowSt || !prevSt || nowSt === prevSt) return null;
   return nowSt === "BULLISH" ? "BUY_CALL" : "BUY_PUT";
+}
+
+/** Developing day high/low breakout on hourly close (first break of running extreme). */
+export function dayHiLoBreakout(dayCandles: Candle[], i: number): AltAction {
+  if (i % 4 !== 3 || i < 8) return null;
+  const prior = dayCandles.slice(0, i - 3);
+  if (!prior.length) return null;
+  const runHi = Math.max(...prior.map((c) => c.high));
+  const runLo = Math.min(...prior.map((c) => c.low));
+  const cur = dayCandles[i]!.close;
+  const prev = dayCandles[i - 4]!.close;
+  if (prev <= runHi && cur > runHi) return "BUY_CALL";
+  if (prev >= runLo && cur < runLo) return "BUY_PUT";
+  return null;
+}
+
+/** Bollinger(20, 2.5) breakout on trailing history + day candles. Close crosses outside band → continuation. */
+export function bbBreakout20x2_5(series: Candle[], idx: number): AltAction {
+  if (idx < 1) return null;
+  const nowCloses = series.slice(0, idx + 1).map((c) => c.close);
+  const prevCloses = series.slice(0, idx).map((c) => c.close);
+  const nowBB = bollinger(nowCloses, 20, 2.5);
+  const prevBB = bollinger(prevCloses, 20, 2.5);
+  if (!nowBB || !prevBB) return null;
+  const cur = series[idx]!.close, prevClose = series[idx - 1]!.close;
+  if (prevClose <= prevBB.upper && cur > nowBB.upper) return "BUY_CALL";
+  if (prevClose >= prevBB.lower && cur < nowBB.lower) return "BUY_PUT";
+  return null;
+}
+
+/** Swing break N=8: close breaks prior 8-candle high/low with range >= 0.8*ATR.
+ *  Earlier trigger than ST flip — backtested positive on futures. */
+export function swingBreak8(series: Candle[], idx: number, atr14: number): AltAction {
+  if (idx < 10 || series.length < 20) return null;
+  const prior = series.slice(idx - 8, idx);
+  const runHi = Math.max(...prior.map((c) => c.high));
+  const runLo = Math.min(...prior.map((c) => c.low));
+  const cur = series[idx]!.close;
+  const prev = series[idx - 1]!.close;
+  if (series[idx]!.high - series[idx]!.low < 0.8 * atr14) return null;
+  if (prev <= runHi && cur > runHi) return "BUY_CALL";
+  if (prev >= runLo && cur < runLo) return "BUY_PUT";
+  return null;
+}
+
+/** Bollinger(20, 1.5) breakout on trailing history + day candles. Close crosses outside band → continuation. */
+export function bbBreakout20x1_5(series: Candle[], idx: number): AltAction {
+  if (idx < 1) return null;
+  const nowCloses = series.slice(0, idx + 1).map((c) => c.close);
+  const prevCloses = series.slice(0, idx).map((c) => c.close);
+  const nowBB = bollinger(nowCloses, 20, 1.5);
+  const prevBB = bollinger(prevCloses, 20, 1.5);
+  if (!nowBB || !prevBB) return null;
+  const cur = series[idx]!.close, prevClose = series[idx - 1]!.close;
+  if (prevClose <= prevBB.upper && cur > nowBB.upper) return "BUY_CALL";
+  if (prevClose >= prevBB.lower && cur < nowBB.lower) return "BUY_PUT";
+  return null;
+}
+
+/** ST14x3 flip with range filter on trailing history + day candles. */
+export function stFlipHistWithRange(dayData: { atr14: number }, series: Candle[], idx: number, period = 14, mult = 3): AltAction {
+  if (idx < 1) return null;
+  const now = supertrend(series.slice(0, idx + 1), period, mult);
+  const prev = supertrend(series.slice(0, idx), period, mult);
+  if (!now || !prev || now === prev) return null;
+  const c = series[idx]!;
+  const range = c.high - c.low;
+  if (range < 0.8 * dayData.atr14) return null;
+  return now === "BULLISH" ? "BUY_CALL" : "BUY_PUT";
+}
+
+/** Approximate POC from candle data: group by price bins, find highest volume level. */
+export function approximatePOC(candles: Candle[], binSize = 10): number {
+  if (candles.length < 5) return 0;
+
+  const prices: number[] = [];
+  const volumes: number[] = [];
+
+  // Use typical price (H+L+C)/3 for each candle
+  for (const c of candles) {
+    const tp = (c.high + c.low + c.close) / 3;
+    prices.push(tp);
+    volumes.push(c.volume ?? 0);
+  }
+
+  const minPrice = Math.min(...prices);
+  const maxPrice = Math.max(...prices);
+  const bins = Math.ceil((maxPrice - minPrice) / binSize) + 1;
+
+  const binVolumes = new Array(bins).fill(0);
+
+  for (let i = 0; i < prices.length; i++) {
+    const binIndex = Math.floor((prices[i]! - minPrice) / binSize);
+    binVolumes[binIndex] = (binVolumes[binIndex] ?? 0) + (volumes[i] ?? 0);
+  }
+
+  const pocIndex = binVolumes.indexOf(Math.max(...binVolumes));
+  return minPrice + (pocIndex * binSize) + (binSize / 2);
+}
+
+/** POC-based signal: price tests POC level, direction based on position vs POC.
+ *  `pocCandles` should be the current session's completed candles (intraday
+ *  value area). Falls back to the full series prefix when not provided. */
+export function pocSignal(series: Candle[], idx: number, atr14: number, pocCandles?: Candle[]): AltAction {
+  if (idx < 1 || series.length < 20) return null;
+
+  const pool = pocCandles ?? series.slice(0, idx + 1);
+  if (pool.length < 8) return null;
+  const poc = approximatePOC(pool, 10);
+  if (poc === 0) return null;
+
+  const c = series[idx]!;
+  const price = c.close;
+  const distanceToPOC = Math.abs(price - poc);
+  const threshold = atr14 * 0.5;
+
+  if (distanceToPOC > threshold) return null;
+
+  // Direction based on price position vs POC
+  if (price > poc) return "BUY_CALL";
+  if (price < poc) return "BUY_PUT";
+  return null;
 }
 
 export function altEntryAction(

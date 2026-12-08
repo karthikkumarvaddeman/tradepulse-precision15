@@ -11,6 +11,6 @@ export const DEFAULTS = {
   minRelativeVolume: 1.2,
   minAdx: 22,
   entryWindowStart: "09:45",
-  entryWindowEnd: "14:30",
+  entryWindowEnd: "15:00",
   approvalTtlSeconds: 30,
 } as const;

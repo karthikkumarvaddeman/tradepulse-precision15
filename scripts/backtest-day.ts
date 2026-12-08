@@ -3,6 +3,7 @@ import { getInstruments, resolveFuturesInstrument, resolveIndexInstrument } from
 import { fetchHistoricalCandles, type KiteCredentials } from "../src/broker/kiteClient.js";
 import { buildFuturesIndicators, buildHourlyIndicators, buildSpotIndicators15m } from "../src/application/snapshotBuilder.js";
 import { completedCandles, isMarketOpen, isWithinEntryWindow, istDateKey } from "../src/application/marketClock.js";
+import { atr } from "../src/indicators/indicators.js";
 import { evaluatePrecision15 } from "../src/strategy/precisionStrategy.js";
 import { altEntryAction } from "../src/strategy/altStrategies.js";
 import { DailySignalLimiter } from "../src/application/dailySignalLimiter.js";
@@ -14,6 +15,25 @@ const dateArg = process.argv[2]; // e.g. 2026-11-13 (IST date)
 const targetDate = dateArg ?? istDateKey(new Date(Date.now() - 86400e3), TZ);
 
 const creds: KiteCredentials = { apiKey: env.KITE_API_KEY ?? "", accessToken: env.KITE_ACCESS_TOKEN };
+
+// Approximate lot sizes for premium P&L estimate only (engine uses live instrument master).
+const LOT_SIZE: Record<string, number> = { NIFTY: 75, SENSEX: 20 };
+const DELTA_APPROX = 0.5;
+
+function simulateOutcome(dayCandles: Candle[], evalIdx: number, action: string, entry: number, atr14: number) {
+  const dir = action === "BUY_CALL" ? 1 : -1;
+  const stopDist = 1.5 * atr14;
+  const stop = entry - dir * stopDist, target = entry + dir * 1.5 * stopDist;
+  for (let i = evalIdx + 1; i < dayCandles.length; i++) {
+    const c = dayCandles[i]!;
+    const hitStop = dir === 1 ? c.low <= stop : c.high >= stop;
+    const hitTarget = dir === 1 ? c.high >= target : c.low <= target;
+    if (hitStop) return { result: "LOSS" as const, pnlPts: dir * (stop - entry) };
+    if (hitTarget) return { result: "WIN" as const, pnlPts: dir * (target - entry) };
+  }
+  const exit = dayCandles.at(-1)!.close;
+  return { result: "EOD" as const, pnlPts: dir * (exit - entry) };
+}
 
 function toCandle(k: { timestamp: string; open: number; high: number; low: number; close: number; volume: number }): Candle {
   return { timestamp: k.timestamp, open: k.open, high: k.high, low: k.low, close: k.close, volume: k.volume, complete: true };
@@ -50,7 +70,7 @@ for (const symbol of ["NIFTY", "SENSEX"] as const) {
     .map((c) => new Date(Date.parse(c.timestamp) + 15 * 60_000))
     .filter((t) => istDateKey(t, TZ) === targetDate && isMarketOpen(t, TZ));
 
-  const results: { time: string; action: string; score: number; reasons: string[]; rejected: string[]; suppressed?: string }[] = [];
+  const results: { time: string; action: string; score: number; reasons: string[]; rejected: string[]; suppressed?: string; outcome?: string }[] = [];
   for (const evalTime of evalTimes) {
     // Truncate every series to candles fully completed by evalTime, matching
     // what the live engine sees at that instant.
@@ -110,10 +130,21 @@ for (const symbol of ["NIFTY", "SENSEX"] as const) {
       // replay (live positions stay open until manually closed).
       limiter.record({ symbol, candleTimestamp: candleTs } as TradingSignal, targetDate);
       limiter.markPositionOpen(symbol as IndexSymbol);
+      // Simulate outcome: 1.5xATR stop / 1.5R target / EOD, premium ≈ pts x delta x lot
+      let outcome = "";
+      const evalIdx = todayCandles.findIndex((c) => Date.parse(c.timestamp) + 15 * 60_000 === evalTime.getTime());
+      const dayStartIdx = spot15m.length - todayCandles.length;
+      const atr14 = atr(spot15m.slice(Math.max(0, dayStartIdx - 60), dayStartIdx)) ?? 0;
+      if (evalIdx >= 0 && atr14 > 0) {
+        const out = simulateOutcome(todayCandles, evalIdx, altAction, todayCandles[evalIdx]!.close, atr14);
+        const lot = LOT_SIZE[symbol] ?? 0;
+        const premPnl = out.pnlPts * DELTA_APPROX * lot;
+        outcome = ` -> ${out.result} ${out.pnlPts >= 0 ? "+" : ""}${out.pnlPts.toFixed(0)}pts (~₹${premPnl >= 0 ? "+" : ""}${premPnl.toFixed(0)} premium est.)`;
+      }
       results.push({
         time: evalTime.toISOString(), action: altAction, score: 0,
         reasons: [`STRATEGY_MODE=${env.STRATEGY_MODE} entry`, `prevDayClose=${prevDayClose.toFixed(2)}`, `sessionVwap=${iF.vwap.toFixed(2)}`],
-        rejected: [],
+        rejected: [], outcome,
       });
       continue;
     }
@@ -135,7 +166,7 @@ for (const symbol of ["NIFTY", "SENSEX"] as const) {
   const holds = results.filter((r) => r.action.startsWith("HOLD"));
   console.log(`evaluations: ${results.length} | actionable: ${actionable.length} | suppressed: ${suppressed.length} | holds: ${holds.length}`);
   for (const r of actionable) {
-    console.log(`  ${r.time}  ${r.action}  score=${r.score}`);
+    console.log(`  ${r.time}  ${r.action}  score=${r.score}${r.outcome ?? ""}`);
     for (const reason of r.reasons) console.log(`      + ${reason}`);
   }
   for (const r of suppressed) {
