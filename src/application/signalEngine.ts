@@ -9,7 +9,7 @@ import { fetchHistoricalCandles, fetchQuotes, requestAccessToken, type KiteCrede
 import { buildFuturesIndicators, buildHourlyIndicators, buildSpotIndicators15m } from "./snapshotBuilder.js";
 import { completedCandles, getFoCloseTime, isFoExpiryDay, isMarketOpen, isWithinEntryWindow, istDateKey } from "./marketClock.js";
 import { evaluatePrecision15 } from "../strategy/precisionStrategy.js";
-import { altEntryAction, approximatePOC, bbBreakout20x1_5, dayHiLoBreakout, pocSignal, stFlipHistWithRange, supertrendFlipAt, swingBreak8 } from "../strategy/altStrategies.js";
+import { altEntryAction, approximatePOC, bbBreakout20x1_5, dayHiLoBreakout, pocSignal, stFlipHistWithRange, supertrendFlipAt, swingBreak8, swingBreak8Confirmed } from "../strategy/altStrategies.js";
 import { atr, ema, supertrend, vwap } from "../indicators/indicators.js";
 import { chooseLiquidOption } from "../options/optionSelector.js";
 import { calculateAffordableLots, DEFAULT_RISK_CONFIG, hasHitDailyLossLimit } from "../risk/riskManager.js";
@@ -402,6 +402,7 @@ export class SignalEngine {
       let altAction: ReturnType<typeof altEntryAction> = null;
       let triggerCandleTs = candleTs;
       let catchUp = false;
+      let altTriggerKind: "supertrend" | "breakout" | "swing8" | null = null;
       if (env.STRATEGY_MODE === "supertrend" && snapshot.marketOpen) {
         // Catch-up scan: walk every completed candle today so a flip that
         // occurred while the engine had no valid data (e.g. expired Kite
@@ -412,7 +413,11 @@ export class SignalEngine {
         const dayAtr = atr(spot15m.slice(Math.max(0, dayStartIdx - 60), dayStartIdx));
         for (let i = dayStartIdx; i < spot15m.length; i++) {
           const flipA = supertrendFlipAt(spot15m, i);
-          const a = flipA ?? (env.INCLUDE_BREAKOUTS === "true" ? dayHiLoBreakout(todayCandles, i - dayStartIdx) : null);
+          const bbA = flipA ? null : (env.INCLUDE_BREAKOUTS === "true" ? dayHiLoBreakout(todayCandles, i - dayStartIdx) : null);
+          const swA = (flipA || bbA || env.SWING_SIGNALS_ENABLED !== "true" || dayAtr == null || !(dayAtr > 0))
+            ? null
+            : swingBreak8Confirmed(spot15m, i, dayAtr);
+          const a = flipA ?? bbA ?? swA;
           if (!a) continue;
           const fc = spot15m[i]!;
           // Range filter applies to flips only (breakout candles are large by nature)
@@ -422,6 +427,7 @@ export class SignalEngine {
           if (!isWithinEntryWindow(candleEnd, this.timeZone)) continue;
           if (!this.limiter.canEmit(altDateKey, symbol, ts)) continue;
           altAction = a;
+          altTriggerKind = flipA ? "supertrend" : bbA ? "breakout" : "swing8";
           triggerCandleTs = ts;
           catchUp = ts !== candleTs;
           break;
@@ -453,7 +459,7 @@ export class SignalEngine {
       }
       const decision: SignalDecision = {
         action: altAction, regime: "UNCLEAR", score: 0,
-        reasons: [`STRATEGY_MODE=${env.STRATEGY_MODE} — ${env.STRATEGY_MODE === "vwap" ? "VWAP reclaim" : env.STRATEGY_MODE === "gapfade" ? "gap-fade" : env.STRATEGY_MODE === "supertrend" ? "15m Supertrend(14,3) flip" : env.STRATEGY_MODE === "combo-regime" ? "regime combo (calm=gap-fade / trend=late VWAP)" : "combo (gap-fade / late VWAP)"} entry`],
+        reasons: [`STRATEGY_MODE=${env.STRATEGY_MODE} — ${altTriggerKind === "swing8" ? "Swing break(8) confirmed — early-trend entry" : altTriggerKind === "breakout" ? "day high/low breakout" : env.STRATEGY_MODE === "vwap" ? "VWAP reclaim" : env.STRATEGY_MODE === "gapfade" ? "gap-fade" : env.STRATEGY_MODE === "supertrend" ? "15m Supertrend(14,3) flip" : env.STRATEGY_MODE === "combo-regime" ? "regime combo (calm=gap-fade / trend=late VWAP)" : "combo (gap-fade / late VWAP)"} entry`],
         rejectedReasons: [],
       };
       if (catchUp) decision.reasons.push(`Late catch-up: flip detected on candle ${triggerCandleTs} (engine was not evaluating at that time). Verify the move is still valid before entering.`);
@@ -818,7 +824,7 @@ export class SignalEngine {
         if ([...this.swingPaper.values()].some((t) => t.sym === symbol && t.status === "OPEN")) continue;
         const atr14 = atr(series.slice(-60)) ?? 0;
         if (!(atr14 > 0)) continue;
-        const action = swingBreak8(series, series.length - 1, atr14);
+        const action = swingBreak8Confirmed(series, series.length - 1, atr14);
         if (!action) continue;
         this.swingSeen.add(key);
         const last = series.at(-1)!;
