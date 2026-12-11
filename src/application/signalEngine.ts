@@ -15,6 +15,7 @@ import { chooseLiquidOption } from "../options/optionSelector.js";
 import { calculateAffordableLots, DEFAULT_RISK_CONFIG, hasHitDailyLossLimit } from "../risk/riskManager.js";
 import { DailySignalLimiter } from "./dailySignalLimiter.js";
 import { SignalStore } from "./signalStore.js";
+import { PaperTradeLog, type PaperTierSummary } from "./paperTradeLog.js";
 import { TelegramNotifier } from "../notifications/telegram.js";
 
 const SYMBOLS: IndexSymbol[] = ["NIFTY", "SENSEX"];
@@ -63,6 +64,7 @@ export interface EngineStatus {
   futuresPaperClosed: StockPaperTrade[];
   pocPaper: StockPaperTrade[];
   pocPaperClosed: StockPaperTrade[];
+  paperSummary?: PaperTierSummary[];
 }
 
 export interface StockPaperTrade {
@@ -135,8 +137,11 @@ export class SignalEngine {
   private readonly pocPaperClosed: StockPaperTrade[] = [];
   private readonly envFilePath = path.resolve(process.cwd(), ".env");
 
-  constructor(options: { store: SignalStore; pollMs?: number }) {
+  private readonly paperLog: PaperTradeLog | null;
+
+  constructor(options: { store: SignalStore; pollMs?: number; paperLog?: PaperTradeLog | null }) {
     this.store = options.store;
+    this.paperLog = options.paperLog ?? null;
     this.pollMs = options.pollMs ?? 30_000;
     this.credentials = { apiKey: env.KITE_API_KEY ?? "", apiSecret: env.KITE_API_SECRET, accessToken: env.KITE_ACCESS_TOKEN };
     this.timeZone = env.APP_TIMEZONE;
@@ -278,6 +283,7 @@ export class SignalEngine {
       futuresPaperClosed: [...this.futuresPaperClosed],
       pocPaper: [...this.pocPaper.values()],
       pocPaperClosed: [...this.pocPaperClosed],
+      paperSummary: this.paperLog?.summary(istDateKey(now, this.timeZone)),
     };
   }
 
@@ -703,6 +709,7 @@ export class SignalEngine {
       const icon = pt.status === "WIN" ? "✅" : pt.status === "LOSS" ? "❌" : "⏹";
       void this.telegram.send(`${icon} STOCK PAPER ${pt.status} ${pt.sym} ${pt.action} @${pt.entry.toFixed(2)} → ${pt.exit!.toFixed(2)} | ${pt.pnlPct >= 0 ? "+" : ""}${pt.pnlPct.toFixed(2)}%`);
       this.stockPaperClosed.push({ ...pt });
+      this.paperLog?.record("STOCK", pt, this.timeZone);
       for (const [k, v] of this.stockPaper) if (v === pt) this.stockPaper.delete(k);
     }
   }
@@ -787,6 +794,7 @@ export class SignalEngine {
       const icon = pt.status === "WIN" ? "✅" : pt.status === "LOSS" ? "❌" : "⏹";
       void this.telegram.send(`${icon} BB PAPER ${pt.status} ${pt.sym} ${pt.action} @${pt.entry.toFixed(2)} → ${pt.exit!.toFixed(2)} | ${pt.pnlPct >= 0 ? "+" : ""}${pt.pnlPct.toFixed(2)}%`);
       this.bbPaperClosed.push({ ...pt });
+      this.paperLog?.record("BB", pt, this.timeZone);
       for (const [k, v] of this.bbPaper) if (v === pt) this.bbPaper.delete(k);
     }
   }
@@ -888,6 +896,7 @@ export class SignalEngine {
       const icon = pt.status === "WIN" ? "✅" : pt.status === "LOSS" ? "❌" : "⏹";
       void this.telegram.send(`${icon} SWING PAPER ${pt.status} ${pt.sym} ${pt.action} @${pt.entry.toFixed(2)} → ${pt.exit!.toFixed(2)} | ${pt.pnlPct >= 0 ? "+" : ""}${pt.pnlPct.toFixed(2)}%`);
       this.swingPaperClosed.push({ ...pt });
+      this.paperLog?.record("SWING", pt, this.timeZone);
       for (const [k, v] of this.swingPaper) if (v === pt) this.swingPaper.delete(k);
     }
   }
@@ -1089,6 +1098,7 @@ export class SignalEngine {
       const icon = pt.status === "WIN" ? "✅" : pt.status === "LOSS" ? "❌" : "⏹";
       void this.telegram.send(`${icon} FUTURES PAPER ${pt.status} ${pt.sym} ${pt.action} @${pt.entry.toFixed(2)} → ${pt.exit!.toFixed(2)} | ${pt.pnlPct >= 0 ? "+" : ""}${pt.pnlPct.toFixed(2)}%`);
       this.futuresPaperClosed.push({ ...pt });
+      this.paperLog?.record("FUTURES", pt, this.timeZone);
       for (const [k, v] of this.futuresPaper) if (v === pt) this.futuresPaper.delete(k);
     }
   }
@@ -1118,6 +1128,7 @@ export class SignalEngine {
       const icon = pt.status === "WIN" ? "✅" : pt.status === "LOSS" ? "❌" : "⏹";
       void this.telegram.send(`${icon} POC PAPER ${pt.status} ${pt.sym} ${pt.action} @${pt.entry.toFixed(2)} → ${pt.exit!.toFixed(2)} | ${pt.pnlPct >= 0 ? "+" : ""}${pt.pnlPct.toFixed(2)}%`);
       this.pocPaperClosed.push({ ...pt });
+      this.paperLog?.record("POC", pt, this.timeZone);
       for (const [k, v] of this.pocPaper) if (v === pt) this.pocPaper.delete(k);
     }
   }
@@ -1509,9 +1520,9 @@ export class SignalEngine {
     if (!this.telegram?.isConfigured) return;
     if (!signal.option) {
       const lines = [
-        `TradePulse ${signal.action} — ${signal.symbol} [${env.STRATEGY_MODE}]`,
-        `Underlying entry ~${signal.entryLimitPrice} | stop ${signal.underlyingStopLevel ?? "—"} | target ${signal.underlyingTargetLevel ?? "—"}`,
-        `Candle ${signal.candleTimestamp} | valid ~30min — execute manually. Dashboard: http://127.0.0.1:${env.PORT}`,
+        `📈 TradePulse ${signal.action} — ${signal.symbol} [${env.STRATEGY_MODE}]`,
+        `Entry ~${signal.entryLimitPrice} | SL ~${signal.underlyingStopLevel ?? "—"} | Target ~${signal.underlyingTargetLevel ?? "—"}`,
+        `Valid ~30min — execute manually → http://127.0.0.1:${env.PORT}`,
       ];
       try {
         await this.telegram.send(lines.join("\n"));
@@ -1524,19 +1535,12 @@ export class SignalEngine {
     const skipped = signal.status === "SKIPPED_RISK_BUDGET";
     const lines = [
       skipped
-        ? `⚠️ TradePulse ${signal.action} SKIPPED — ${signal.symbol} (risk budget)`
-        : `TradePulse ${signal.action} — ${signal.symbol}`,
-      signal.score > 0
-        ? `Score ${signal.score}/100 (confluence, not a probability) | Regime: ${signal.regime}`
-        : `Rule-based trigger (${env.STRATEGY_MODE}) — no confluence score | Regime: ${signal.regime}`,
-      `Contract: ${o.exchange}:${o.tradingsymbol} strike ${o.strike} exp ${o.expiry}`,
-      `Bid ${o.bid} / Ask ${o.ask} / LTP ${o.ltp} | Qty ${signal.quantity ?? "-"}`,
-      `Entry limit ~${signal.entryLimitPrice} | Premium stop ~${signal.stopLossPremium} | Target ~${signal.targetPremium}`,
-      `Underlying ${signal.symbol}: stop ${signal.underlyingStopLevel ?? "—"} | target ${signal.underlyingTargetLevel ?? "—"}`,
-      `Est. risk ~₹${Math.round(signal.maxRiskInr ?? 0)} | Candle ${signal.candleTimestamp}`,
+        ? `⚠️ TradePulse ${signal.action} SKIPPED — ${signal.symbol}`
+        : `📈 TradePulse ${signal.action} — ${signal.symbol}`,
+      `${o.tradingsymbol} | ${o.strike} ${o.optionType} exp ${o.expiry.slice(5)} | Qty ${signal.quantity ?? "-"}`,
       skipped
-        ? "No action needed — suppressed by risk rules. Dashboard: http://127.0.0.1:" + env.PORT
-        : `Valid until ${signal.approvalExpiresAt} — place orders manually. Dashboard: http://127.0.0.1:${env.PORT}`,
+        ? "Suppressed by risk rules — no action needed → http://127.0.0.1:" + env.PORT
+        : `Entry ~${signal.entryLimitPrice} | SL ~${signal.stopLossPremium} | Target ~${signal.targetPremium}\nValid until ${signal.approvalExpiresAt} → http://127.0.0.1:${env.PORT}`,
     ];
     try {
       await this.telegram.send(lines.join("\n"));

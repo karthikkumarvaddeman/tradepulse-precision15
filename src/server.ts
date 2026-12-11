@@ -7,12 +7,15 @@ import { env, capitalConfigured, isLiveOrderEnabled, kiteConfigured } from "./co
 import { kiteLoginUrl } from "./broker/kiteClient.js";
 import { SignalStore } from "./application/signalStore.js";
 import { SignalEngine } from "./application/signalEngine.js";
+import { PaperTradeLog } from "./application/paperTradeLog.js";
+import { istDateKey } from "./application/marketClock.js";
 
 const app = express();
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.resolve(currentDir, "../public");
 const signalStore = new SignalStore(path.resolve(currentDir, "../data/signals.json"));
-const engine = new SignalEngine({ store: signalStore });
+const paperLog = new PaperTradeLog(path.resolve(currentDir, "../data/paper-trades.json"));
+const engine = new SignalEngine({ store: signalStore, paperLog });
 
 app.disable("x-powered-by");
 app.use(helmet({ contentSecurityPolicy: false }));
@@ -46,6 +49,13 @@ app.get("/api/signals", (_req, res) => {
 
 app.get("/api/status", (_req, res) => {
   res.json(engine.status());
+});
+
+app.get("/api/paper-log", (req, res) => {
+  const date = typeof req.query.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+    ? req.query.date
+    : istDateKey(new Date(), env.APP_TIMEZONE);
+  res.json({ date, trades: paperLog.forDate(date), summary: paperLog.summary(date) });
 });
 
 app.post("/api/signals/:id/close", requireLocalToken, (req, res) => {
