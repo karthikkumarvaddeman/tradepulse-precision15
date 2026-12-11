@@ -120,3 +120,31 @@ These looked good on paper but failed your backtests — don't use them:
 **Tuning Source:** 180–246 day backtests on NIFTY/SENSEX 15m candles, tested across 50+ strategy variants. This playbook reflects only the rules that demonstrated positive, replicable edge in your data.
 
 **Disclaimer:** Educational framework only. Past performance ≠ future results. Test in paper mode before real capital.
+
+---
+
+## Tier Validation Status (as of 2026-12-11)
+
+*Review this section when deciding which tiers deserve real capital. Update after ~20+ live paper trades per tier.*
+
+| Tier | Instrument | Trigger | Evidence | Live Status | Verdict |
+|---|---|---|---|---|---|
+| **ST(14,3) flip** | Options | 15m Supertrend flip, range ≥0.8×ATR filter | 180-day backtest +36 pts/trade; live closed-trades ₹20.9k/13 trades (9W/4L) as of Dec 11 | ✅ Approval-gated option signals | **PRIMARY EDGE — keep** |
+| **SWING8 confirmed** | Options | 8-candle high/low break + margin ≥0.1×ATR + strong close; **entries cut off after 13:30 IST** | 300-day sequential: +28 pts/trade, 35% WR (cutoff variant); real-premium backtest positive both expiry tenors but ~30 trades only | ✅ Approval-gated option signals + paper alerts | **PROMISING — observe 2–4 weeks** |
+| **SWING8 base** | Futures | Same break, no confirmation filters, no time cutoff | 300-day spot: +10k pts total; futures 47-day window: breakeven/negative | ✅ Paper-tracked in futures chain | **WEAK — watch only** |
+| **BB20x2.5 breakout** | Options | Band breakout | Real-premium backtest NEGATIVE (−₹1.5k to −₹2.6k per window); cost-fragile | 🟡 Telegram + paper alerts only | **DO NOT promote to signals** |
+| **Futures chain (ST+BB+swing)** | Futures | First of ST/BB/swing per candle | BB carried 7-week futures window (+₹23k NIFTY / +₹15k SENSEX) | ✅ Paper-tracked | **Watch — best futures candidate** |
+| **POC** | — | Volume-profile confluence | Lookahead bug found; honest retest −916 pts | ❌ Disabled (`POC_SIGNALS_ENABLED=false`) | **DEAD — do not revive without new evidence** |
+| **Stocks/watchlist** | Equity | ST flips on stock candles | Not validated for this use | ❌ Disabled | **OFF** |
+
+### Key numbers to remember
+- Options costs (~₹100–250/lot incl. spread) kill high-frequency edges — per-trade quality > total capture for options
+- Swing8's edge is *early entry*; its worst case is late-day signals (hence 13:30 cutoff)
+- ST flip's edge is *confirmation*; fewer trades, bigger per-trade profit (~₹470/trade vs ~₹140 raw swing)
+- Paper-tier results persist in `data/paper-trades.json`; query `/api/paper-log?date=YYYY-MM-DD`
+- Manual signal closes with realized P&L persist in `data/signals.json` (`closedTrades`)
+
+### Promotion rules
+- A paper tier earns option-signal status only after ~20+ live paper trades with positive net P&L
+- A signal tier gets demoted if live results contradict backtest over ~30 trades
+- Never add a tier based on <30 backtest trades — that's noise

@@ -93,6 +93,16 @@ function optionTypeFor(action: "BUY_CALL" | "BUY_PUT"): OptionType {
   return action === "BUY_CALL" ? "CE" : "PE";
 }
 
+/** Options swing8: no new entries on candles ending after 13:30 IST (300d test: late entries weaker, costs amplify). */
+const SWING_OPTIONS_LAST_ENTRY_MIN = 13 * 60 + 30;
+
+function candleEndIstMinutes(c: Candle, timeZone: string): number {
+  const end = new Date(Date.parse(c.timestamp) + 15 * 60_000);
+  const hm = end.toLocaleTimeString("en-GB", { timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+  const [h, m] = hm.split(":").map(Number);
+  return (h ?? 0) * 60 + (m ?? 0);
+}
+
 export class SignalEngine {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
@@ -139,7 +149,7 @@ export class SignalEngine {
 
   private readonly paperLog: PaperTradeLog | null;
 
-  constructor(options: { store: SignalStore; pollMs?: number; paperLog?: PaperTradeLog | null }) {
+  constructor(options: { store: SignalStore; pollMs?: number; paperLog?: PaperTradeLog | null; limiterStatePath?: string }) {
     this.store = options.store;
     this.paperLog = options.paperLog ?? null;
     this.pollMs = options.pollMs ?? 30_000;
@@ -148,7 +158,7 @@ export class SignalEngine {
     this.telegram = env.TELEGRAM_ENABLED === "true" && env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID
       ? new TelegramNotifier({ botToken: env.TELEGRAM_BOT_TOKEN, chatId: env.TELEGRAM_CHAT_ID })
       : null;
-    this.limiter = new DailySignalLimiter(env.MAX_TRADES_PER_DAY, env.MAX_OPEN_RECOMMENDATIONS);
+    this.limiter = new DailySignalLimiter(env.MAX_TRADES_PER_DAY, env.MAX_OPEN_RECOMMENDATIONS, options.limiterStatePath);
     for (const symbol of SYMBOLS) {
       this.statuses.set(symbol, { symbol, evaluatedAt: null, candleTimestamp: null, dataAsOf: null, decision: null, suppressedReason: null, error: null });
     }
@@ -420,7 +430,7 @@ export class SignalEngine {
         for (let i = dayStartIdx; i < spot15m.length; i++) {
           const flipA = supertrendFlipAt(spot15m, i);
           const bbA = flipA ? null : (env.INCLUDE_BREAKOUTS === "true" ? dayHiLoBreakout(todayCandles, i - dayStartIdx) : null);
-          const swA = (flipA || bbA || env.SWING_SIGNALS_ENABLED !== "true" || dayAtr == null || !(dayAtr > 0))
+          const swA = (flipA || bbA || env.SWING_SIGNALS_ENABLED !== "true" || dayAtr == null || !(dayAtr > 0) || candleEndIstMinutes(spot15m[i]!, this.timeZone) > SWING_OPTIONS_LAST_ENTRY_MIN)
             ? null
             : swingBreak8Confirmed(spot15m, i, dayAtr);
           const a = flipA ?? bbA ?? swA;
@@ -474,6 +484,7 @@ export class SignalEngine {
         status.suppressedReason = "Risk budget check failed for the selected option.";
         return;
       }
+      signal.engine = altTriggerKind ?? env.STRATEGY_MODE;
       const dayOpen = todayCandles[0]?.open ?? 0;
       const isGapDay = dayOpen > 0 && Math.abs((dayOpen - prevDayClose) / prevDayClose) > 0.004;
       const useGapFillTarget = env.STRATEGY_MODE === "gapfade" || ((env.STRATEGY_MODE === "combo" || env.STRATEGY_MODE === "combo-late" || env.STRATEGY_MODE === "combo-regime") && isGapDay);
@@ -826,6 +837,7 @@ export class SignalEngine {
         const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "15minute", from, now, false, this.timeZone);
         const series = completedCandles(raw.map(toCandle), 15, now);
         if (series.length < 25) continue;
+        if (candleEndIstMinutes(series.at(-1)!, this.timeZone) > SWING_OPTIONS_LAST_ENTRY_MIN) continue;
         const key = `${symbol}:${series.at(-1)!.timestamp}`;
         if (this.swingSeen.has(key)) continue;
         // one open swing position per symbol (matches backtest's sequential rule)

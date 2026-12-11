@@ -15,7 +15,7 @@ const currentDir = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.resolve(currentDir, "../public");
 const signalStore = new SignalStore(path.resolve(currentDir, "../data/signals.json"));
 const paperLog = new PaperTradeLog(path.resolve(currentDir, "../data/paper-trades.json"));
-const engine = new SignalEngine({ store: signalStore, paperLog });
+const engine = new SignalEngine({ store: signalStore, paperLog, limiterStatePath: path.resolve(currentDir, "../data/limiter-state.json") });
 
 app.disable("x-powered-by");
 app.use(helmet({ contentSecurityPolicy: false }));

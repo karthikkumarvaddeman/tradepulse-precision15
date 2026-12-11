@@ -10,6 +10,7 @@ interface ClosedTradeRecord {
   signalId: string;
   closedAt: string;
   realizedPnlInr: number;
+  engine?: string;
 }
 
 interface StoreFile {
@@ -96,7 +97,7 @@ export class SignalStore {
     const previousStatus = signal.status;
     this.closedIds.add(id);
     signal.status = "CLOSED_MANUAL";
-    const record = { signalId: id, closedAt: now.toISOString(), realizedPnlInr };
+    const record: ClosedTradeRecord = { signalId: id, closedAt: now.toISOString(), realizedPnlInr, engine: signal.engine };
     this.closedTrades.set(id, record);
     try {
       this.persist();

@@ -89,6 +89,8 @@ export interface TradingSignal {
   underlyingTargetLevel?: number;
   maxRiskInr?: number;
   approvalExpiresAt?: string;
+  /** Which engine fired this signal: supertrend | swing8 | bbband | breakout | vwap | gapfade | combo | precision15 */
+  engine?: string;
 }
 
 export interface SignalDecision {
