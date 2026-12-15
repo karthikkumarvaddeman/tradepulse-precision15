@@ -20,6 +20,7 @@ const schema = z.object({
   FUTURES_SIGNALS_ENABLED: z.string().default("false"),
   POC_SIGNALS_ENABLED: z.string().default("false"),
   SWING_SIGNALS_ENABLED: z.string().default("false"),
+  SWING3M_ENABLED: z.string().default("false"),
   INCLUDE_BREAKOUTS: z.string().default("false"),
   LIVE_ORDER_PLACEMENT_ENABLED: z.string().default("false"),
   KITE_STATIC_IP_CONFIRMED: z.string().default("false"),
