@@ -9,7 +9,7 @@ import { fetchHistoricalCandles, fetchQuotes, requestAccessToken, type KiteCrede
 import { buildFuturesIndicators, buildHourlyIndicators, buildSpotIndicators15m } from "./snapshotBuilder.js";
 import { completedCandles, getFoCloseTime, isFoExpiryDay, isMarketOpen, isWithinEntryWindow, istDateKey } from "./marketClock.js";
 import { evaluatePrecision15 } from "../strategy/precisionStrategy.js";
-import { altEntryAction, approximatePOC, bbBreakout20x1_5, dayHiLoBreakout, pocSignal, stFlipHistWithRange, supertrendFlipAt, swingBreak8, swingBreak8Confirmed } from "../strategy/altStrategies.js";
+import { altEntryAction, approximatePOC, bbBreakout20x1_5, dayHiLoBreakout, mom3Fire15m, pocSignal, squeezeFire15m, stFlipHistWithRange, supertrendFlipAt, swingBreak8, swingBreak8Confirmed } from "../strategy/altStrategies.js";
 import { atr, ema, supertrend, vwap } from "../indicators/indicators.js";
 import { chooseLiquidOption } from "../options/optionSelector.js";
 import { calculateAffordableLots, DEFAULT_RISK_CONFIG, hasHitDailyLossLimit } from "../risk/riskManager.js";
@@ -18,6 +18,8 @@ import { SignalStore } from "./signalStore.js";
 import { PaperTradeLog, type PaperTierSummary } from "./paperTradeLog.js";
 import { PaperStateStore, type TierPaperState } from "./paperStateStore.js";
 import { TelegramNotifier } from "../notifications/telegram.js";
+import { OrderBook, autoTradeGate, placeAutoOrder } from "../broker/orderService.js";
+import { AutoExitManager } from "../broker/exitManager.js";
 
 const SYMBOLS: IndexSymbol[] = ["NIFTY", "SENSEX"];
 // Nifty 50 equity basket for stock buy/sell alerts (ST flip on 15m, manual execution).
@@ -59,10 +61,12 @@ export interface EngineStatus {
   stockPaperClosed: StockPaperTrade[];
   bbPaper: StockPaperTrade[];
   bbPaperClosed: StockPaperTrade[];
+  bbKCPaper: StockPaperTrade[];
+  bbKCClosed: StockPaperTrade[];
+  mom3Paper: StockPaperTrade[];
+  mom3Closed: StockPaperTrade[];
   swingPaper: StockPaperTrade[];
   swingPaperClosed: StockPaperTrade[];
-  swing3mPaper: StockPaperTrade[];
-  swing3mPaperClosed: StockPaperTrade[];
   futuresPaper: StockPaperTrade[];
   futuresPaperClosed: StockPaperTrade[];
   pocPaper: StockPaperTrade[];
@@ -96,42 +100,17 @@ function optionTypeFor(action: "BUY_CALL" | "BUY_PUT"): OptionType {
   return action === "BUY_CALL" ? "CE" : "PE";
 }
 
-/** Options swing8: no new entries on candles ending after 13:30 IST (300d test: late entries weaker, costs amplify). */
-const SWING_OPTIONS_LAST_ENTRY_MIN = 13 * 60 + 30;
+/** Options swing8: no new entries on candles ending after 13:00 IST (240d/120d sweep: 13:xx entries ~0-10% win, deeply negative). */
+const SWING_OPTIONS_LAST_ENTRY_MIN = 13 * 60;
+/** Midday lull: suppress new option signals on candles ending 13:00–14:00 IST (both windows: ~10% win, −20 to −76 pts/trade). */
+const MIDDAY_LULL_START_MIN = env.MIDDAY_LULL_START_MIN;
+const MIDDAY_LULL_END_MIN = env.MIDDAY_LULL_END_MIN;
 
 function candleEndIstMinutes(c: Candle, timeZone: string): number {
   const end = new Date(Date.parse(c.timestamp) + 15 * 60_000);
   const hm = end.toLocaleTimeString("en-GB", { timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
   const [h, m] = hm.split(":").map(Number);
   return (h ?? 0) * 60 + (m ?? 0);
-}
-
-/** Aggregate intraday candles (3m) into 15m buckets keyed by IST wall-clock bucket. */
-function resampleTo15m(candles: Candle[], candleMinutes: number, timeZone: string): Candle[] {
-  const groups = new Map<string, Candle[]>();
-  for (const c of candles) {
-    const end = new Date(Date.parse(c.timestamp) + candleMinutes * 60_000);
-    const date = istDateKey(end, timeZone);
-    const hm = end.toLocaleTimeString("en-GB", { timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
-    const [h, m] = hm.split(":").map(Number);
-    const bucketMin = Math.floor(((h ?? 0) * 60 + (m ?? 0)) / 15) * 15;
-    const key = `${date}|${bucketMin}`;
-    (groups.get(key) ?? groups.set(key, []).get(key)!).push(c);
-  }
-  const out: Candle[] = [];
-  for (const arr of groups.values()) {
-    arr.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
-    out.push({
-      timestamp: arr[0]!.timestamp,
-      open: arr[0]!.open,
-      high: Math.max(...arr.map((x) => x.high)),
-      low: Math.min(...arr.map((x) => x.low)),
-      close: arr.at(-1)!.close,
-      volume: arr.reduce((a, x) => a + (x.volume ?? 0), 0),
-      complete: true,
-    });
-  }
-  return out.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
 }
 
 export class SignalEngine {
@@ -152,6 +131,7 @@ export class SignalEngine {
   private watchlistDateKey = "";
   private lastBriefAt = 0;
   private lastPreMarketKey = "";
+  private eodPnlKey = "";
   private stockScanSlot = -1;
   private stockScanDateKey = "";
   private readonly stockSeen = new Set<string>();
@@ -159,18 +139,25 @@ export class SignalEngine {
   private readonly stockPaper = new Map<string, StockPaperTrade>();
   private readonly stockPaperClosed: StockPaperTrade[] = [];
   private bbPaperDateKey = "";
+  private bbScanSlot = -1;
   private readonly bbPaper = new Map<string, StockPaperTrade>();
   private readonly bbPaperClosed: StockPaperTrade[] = [];
+  private bbKCPaperDateKey = "";
+  private kcbbScanSlot = -1;
+  private readonly bbKCPaper = new Map<string, StockPaperTrade>();
+  private readonly bbKCPaperClosed: StockPaperTrade[] = [];
   private readonly bbSeen = new Set<string>();
+  private readonly bbKCSeen = new Set<string>();
+  private mom3PaperDateKey = "";
+  private mom3ScanSlot = -1;
+  private readonly mom3Paper = new Map<string, StockPaperTrade>();
+  private readonly mom3PaperClosed: StockPaperTrade[] = [];
+  private readonly mom3Seen = new Set<string>();
   private swingPaperDateKey = "";
+  private swingScanSlot = -1;
   private readonly swingPaper = new Map<string, StockPaperTrade>();
   private readonly swingPaperClosed: StockPaperTrade[] = [];
   private readonly swingSeen = new Set<string>();
-  private swing3mScanSlot = -1;
-  private swing3mPaperDateKey = "";
-  private readonly swing3mPaper = new Map<string, StockPaperTrade>();
-  private readonly swing3mPaperClosed: StockPaperTrade[] = [];
-  private readonly swing3mSeen = new Set<string>();
   private futuresScanSlot = -1;
   private futuresScanDateKey = "";
   private readonly futuresSeen = new Set<string>();
@@ -185,16 +172,22 @@ export class SignalEngine {
 
   private readonly paperLog: PaperTradeLog | null;
   private readonly paperState: PaperStateStore | null;
+  private readonly orderBook: OrderBook | null;
+  private readonly exitManager: AutoExitManager | null;
 
-  constructor(options: { store: SignalStore; pollMs?: number; paperLog?: PaperTradeLog | null; limiterStatePath?: string; paperStatePath?: string }) {
+  constructor(options: { store: SignalStore; pollMs?: number; paperLog?: PaperTradeLog | null; limiterStatePath?: string; paperStatePath?: string; orderBookPath?: string }) {
     this.store = options.store;
     this.paperLog = options.paperLog ?? null;
     this.paperState = options.paperStatePath ? new PaperStateStore(options.paperStatePath) : null;
+    this.orderBook = options.orderBookPath ? new OrderBook(options.orderBookPath) : null;
     this.pollMs = options.pollMs ?? 30_000;
     this.credentials = { apiKey: env.KITE_API_KEY ?? "", apiSecret: env.KITE_API_SECRET, accessToken: env.KITE_ACCESS_TOKEN };
     this.timeZone = env.APP_TIMEZONE;
     this.telegram = env.TELEGRAM_ENABLED === "true" && env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID
       ? new TelegramNotifier({ botToken: env.TELEGRAM_BOT_TOKEN, chatId: env.TELEGRAM_CHAT_ID })
+      : null;
+    this.exitManager = this.orderBook
+      ? new AutoExitManager(this.credentials, this.orderBook, this.store, this.telegram, this.timeZone)
       : null;
     this.limiter = new DailySignalLimiter(env.MAX_TRADES_PER_DAY, env.MAX_OPEN_RECOMMENDATIONS, options.limiterStatePath);
     for (const symbol of SYMBOLS) {
@@ -224,8 +217,9 @@ export class SignalEngine {
     return [
       { name: "STOCK", map: this.stockPaper, closed: this.stockPaperClosed, seen: this.stockSeen },
       { name: "BB", map: this.bbPaper, closed: this.bbPaperClosed, seen: this.bbSeen },
+      { name: "KCBB", map: this.bbKCPaper, closed: this.bbKCPaperClosed, seen: this.bbKCSeen },
+      { name: "MOM3", map: this.mom3Paper, closed: this.mom3PaperClosed, seen: this.mom3Seen },
       { name: "SWING", map: this.swingPaper, closed: this.swingPaperClosed, seen: this.swingSeen },
-      { name: "SWING3M", map: this.swing3mPaper, closed: this.swing3mPaperClosed, seen: this.swing3mSeen },
       { name: "FUTURES", map: this.futuresPaper, closed: this.futuresPaperClosed, seen: this.futuresSeen },
       { name: "POC", map: this.pocPaper, closed: this.pocPaperClosed, seen: this.pocSeen },
     ];
@@ -247,8 +241,8 @@ export class SignalEngine {
     }
     // Prevent the per-tier daily-reset guards from wiping the restored state.
     this.stockScanDateKey = todayKey; this.stockPaperDateKey = todayKey;
-    this.bbPaperDateKey = todayKey;
-    this.swingPaperDateKey = todayKey; this.swing3mPaperDateKey = todayKey;
+    this.bbPaperDateKey = todayKey; this.bbKCPaperDateKey = todayKey; this.mom3PaperDateKey = todayKey;
+    this.swingPaperDateKey = todayKey;
     this.futuresScanDateKey = todayKey; this.pocScanDateKey = todayKey;
   }
 
@@ -312,7 +306,98 @@ export class SignalEngine {
     if (!stillOpen) this.eodFlattenDateKey = todayKey;
     this.persistPaperState();
     if (lines.length && this.telegram?.isConfigured) {
-      void this.telegram.send(`⏹ EOD PAPER CLOSE — ${lines.length} position(s)\n${lines.join("\n")}`);
+      void this.telegram.sendPaper(`⏹ EOD PAPER CLOSE — ${lines.length} position(s)\n${lines.join("\n")}`);
+    }
+  }
+
+  /** Consecutive realized losses for an engine, most-recent-first from closed trades. */
+  private engineLossStreak(engine: string): number {
+    const recs = this.store.closedTradeRecords()
+      .filter((r) => r.engine === engine)
+      .sort((a, b) => Date.parse(a.closedAt) - Date.parse(b.closedAt));
+    let n = 0;
+    for (let i = recs.length - 1; i >= 0; i--) {
+      if (recs[i]!.realizedPnlInr < 0) n++; else break;
+    }
+    return n;
+  }
+
+  /**
+   * Confluence gate: returns true when at least one OTHER enabled engine also
+   * fires in the same direction on the trigger candle or the previous candle.
+   * Mirrors the catch-up scan's per-engine gates (flags, SENSEX ban, ATR, cutoff).
+   */
+  private confluenceConfirmed(symbol: IndexSymbol, spot15m: Candle[], triggerIdx: number, dir: number, ownKind: string, now: Date): boolean {
+    const todayKey = istDateKey(now, this.timeZone);
+    let dayStartIdx = spot15m.length;
+    for (let i = spot15m.length - 1; i >= 0; i--) {
+      if (istDateKey(new Date(Date.parse(spot15m[i]!.timestamp) + 15 * 60_000), this.timeZone) === todayKey) dayStartIdx = i;
+      else break;
+    }
+    const dayCandles = spot15m.slice(dayStartIdx);
+    const dayAtr = atr(spot15m.slice(Math.max(0, dayStartIdx - 60), dayStartIdx));
+    const hits: { kind: string; dir: number }[] = [];
+    const push = (kind: string, a: "BUY_CALL" | "BUY_PUT" | null) => { if (a) hits.push({ kind, dir: a === "BUY_CALL" ? 1 : -1 }); };
+    for (const gi of [triggerIdx, triggerIdx - 1]) {
+      if (gi < dayStartIdx || gi >= spot15m.length) continue;
+      const c = spot15m[gi]!;
+      const em = candleEndIstMinutes(c, this.timeZone);
+      push("supertrend", supertrendFlipAt(spot15m, gi));
+      if (env.INCLUDE_BREAKOUTS === "true") push("breakout", dayHiLoBreakout(dayCandles, gi - dayStartIdx));
+      if (env.SWING_SIGNALS_ENABLED === "true" && !(symbol === "SENSEX" && env.SWING8_SENSEX_ENABLED !== "true")
+        && dayAtr != null && dayAtr > 0 && em <= SWING_OPTIONS_LAST_ENTRY_MIN) {
+        push("swing8", swingBreak8Confirmed(spot15m, gi, dayAtr));
+      }
+      if (env.MOM3_OPTION_SIGNALS_ENABLED === "true") push("mom3", mom3Fire15m(spot15m, gi));
+      if (env.KCBB_OPTION_SIGNALS_ENABLED === "true") push("kcbb", squeezeFire15m(spot15m, gi));
+    }
+    return hits.some((h) => h.kind !== ownKind && h.dir === dir);
+  }
+
+  /** Fetch completed 15m spot-index candles for a symbol (instrument lookup + history + filtering). */
+  private async fetchSpotSeries(symbol: IndexSymbol, from: Date, now: Date): Promise<Candle[]> {
+    const spotEx = SPOT_EXCHANGE[symbol];
+    const master = await getInstruments(this.credentials, spotEx);
+    const index = resolveIndexInstrument(master, symbol);
+    const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "15minute", from, now, false, this.timeZone);
+    return completedCandles(raw.map(toCandle), 15, now);
+  }
+
+  /**
+   * Shared SL/T1/EOD settlement for every paper tier. `foAware` tiers (FUTURES)
+   * use the expiry-day early-close time; all others use the regular FO close.
+   */
+  private settlePaperTrade(pt: StockPaperTrade, series: Candle[], tierName: string, foAware = false): void {
+    const tier = this.paperTiers().find((t) => t.name === tierName);
+    if (!tier) return;
+    const dir = pt.action === "BUY_CALL" || pt.action === "BUY" ? 1 : -1;
+    const after = series.filter((c) => Date.parse(c.timestamp) > Date.parse(pt.entryTs));
+    for (const c of after) {
+      const hitSl = dir === 1 ? c.low <= pt.sl : c.high >= pt.sl;
+      const hitTgt = dir === 1 ? c.high >= pt.tgt : c.low <= pt.tgt;
+      if (hitSl) { pt.status = "LOSS"; pt.exit = pt.sl; pt.pnlPct = (dir * (pt.sl - pt.entry) / pt.entry) * 100; break; }
+      if (hitTgt) { pt.status = "WIN"; pt.exit = pt.tgt; pt.pnlPct = (dir * (pt.tgt - pt.entry) / pt.entry) * 100; break; }
+    }
+    if (pt.status === "OPEN") {
+      const last = series.at(-1)!;
+      const end = new Date(Date.parse(last.timestamp) + 15 * 60_000);
+      const isExpiryDay = foAware && isFoExpiryDay(end, this.timeZone, pt.sym as "NIFTY" | "SENSEX");
+      const closeMin = getFoCloseTime(end, this.timeZone, isExpiryDay);
+      const hm = end.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+      const [hh, mm] = hm.split(":").map(Number);
+      if ((hh ?? 0) * 60 + (mm ?? 0) >= closeMin) {
+        pt.status = "EOD";
+        pt.exit = last.close;
+        pt.pnlPct = (dir * (last.close - pt.entry) / pt.entry) * 100;
+      }
+    }
+    if (pt.status !== "OPEN" && pt.pnlPct != null && this.telegram) {
+      const icon = pt.status === "WIN" ? "✅" : pt.status === "LOSS" ? "❌" : "⏹";
+      void this.telegram.sendPaper(`${icon} ${tierName} PAPER ${pt.status} ${pt.sym} ${pt.action} @${pt.entry.toFixed(2)} → ${pt.exit!.toFixed(2)} | ${pt.pnlPct >= 0 ? "+" : ""}${pt.pnlPct.toFixed(2)}%`);
+      tier.closed.push({ ...pt });
+      this.paperLog?.record(tierName, pt, this.timeZone);
+      for (const [k, v] of tier.map) if (v === pt) tier.map.delete(k);
+      this.persistPaperState();
     }
   }
 
@@ -377,12 +462,40 @@ export class SignalEngine {
       await this.telegram.send(["TradePulse status", `Market ${st.marketOpen ? "open" : "closed"} · entry window ${st.entryWindowOpen ? "open" : "closed"}`, ...lines].join("\n"));
       return;
     }
+    if (text === "/pnl") {
+      await this.telegram.send(this.pnlReport());
+      return;
+    }
     const result = await this.exchangeRequestToken(text);
     if (result.ok) {
       await this.telegram.send(`✅ Kite login successful (${result.userId}). Access token saved to .env — signals resume on the next poll.`);
     } else {
       await this.telegram.send(`❌ Token exchange failed: ${result.error}\nSend the request_token from the Zerodha redirect URL and try again.`);
     }
+  }
+
+  /** Realized P&L report for Telegram /pnl — today + all-time, per engine. */
+  private pnlReport(): string {
+    const todayKey = istDateKey(new Date(), this.timeZone);
+    const fmt = (n: number) => `${n < 0 ? "-" : "+"}₹${Math.abs(n).toFixed(0)}`;
+    const section = (records: { engine?: string; realizedPnlInr: number }[]) => {
+      if (!records.length) return "  no closed trades";
+      const byEng = new Map<string, { n: number; w: number; pnl: number }>();
+      for (const r of records) {
+        const k = r.engine ?? "legacy";
+        const b = byEng.get(k) ?? { n: 0, w: 0, pnl: 0 };
+        b.n++; if (r.realizedPnlInr > 0) b.w++; b.pnl += r.realizedPnlInr;
+        byEng.set(k, b);
+      }
+      const total = records.reduce((a, r) => a + r.realizedPnlInr, 0);
+      const wins = records.filter((r) => r.realizedPnlInr > 0).length;
+      const lines = [...byEng.entries()].sort((a, b) => a[1].pnl - b[1].pnl)
+        .map(([k, v]) => `  ${k}: ${fmt(v.pnl)} (${v.w}/${v.n} won)`);
+      return [`  total ${records.length} trades | ${wins}W/${records.length - wins}L | net ${fmt(total)}`, ...lines].join("\n");
+    };
+    const recs = this.store.closedTradeRecords();
+    const today = recs.filter((r) => istDateKey(new Date(r.closedAt), this.timeZone) === todayKey);
+    return ["💰 TradePulse P&L", `TODAY (${todayKey}):\n${section(today)}`, `ALL-TIME:\n${section(recs)}`].join("\n\n");
   }
 
   /** Exchange a Kite request_token for a daily access token. Saves to .env on success. */
@@ -423,10 +536,12 @@ export class SignalEngine {
       stockPaperClosed: [...this.stockPaperClosed],
       bbPaper: [...this.bbPaper.values()],
       bbPaperClosed: [...this.bbPaperClosed],
+      bbKCPaper: [...this.bbKCPaper.values()],
+      bbKCClosed: [...this.bbKCPaperClosed],
+      mom3Paper: [...this.mom3Paper.values()],
+      mom3Closed: [...this.mom3PaperClosed],
       swingPaper: [...this.swingPaper.values()],
       swingPaperClosed: [...this.swingPaperClosed],
-      swing3mPaper: [...this.swing3mPaper.values()],
-      swing3mPaperClosed: [...this.swing3mPaperClosed],
       futuresPaper: [...this.futuresPaper.values()],
       futuresPaperClosed: [...this.futuresPaperClosed],
       pocPaper: [...this.pocPaper.values()],
@@ -473,13 +588,16 @@ export class SignalEngine {
       await this.updateWatchlist(new Date());
       await this.maybeMarketBrief(new Date());
       await this.maybePreMarketBrief(new Date());
+      await this.maybeEodPnlBrief(new Date());
       await this.maybeStockScan(new Date());
       await this.maybeBBScan(new Date());
+      await this.maybeKCBScan(new Date());
+      await this.maybeMom3Scan(new Date());
       await this.maybeSwingScan(new Date());
-      await this.maybeSwing3mScan(new Date());
       await this.maybeFuturesScan(new Date());
       await this.maybePOCScan(new Date());
       await this.maybeEodFlatten(new Date());
+      if (this.exitManager) await this.exitManager.tick(new Date());
     } finally {
       this.tickInProgress = false;
     }
@@ -557,8 +675,9 @@ export class SignalEngine {
       const altDateKey = istDateKey(now, this.timeZone);
       let altAction: ReturnType<typeof altEntryAction> = null;
       let triggerCandleTs = candleTs;
+      let triggerIdx = -1;
       let catchUp = false;
-      let altTriggerKind: "supertrend" | "breakout" | "swing8" | null = null;
+      let altTriggerKind: "supertrend" | "breakout" | "swing8" | "mom3" | "kcbb" | null = null;
       if (env.STRATEGY_MODE === "supertrend" && snapshot.marketOpen) {
         // Catch-up scan: walk every completed candle today so a flip that
         // occurred while the engine had no valid data (e.g. expired Kite
@@ -570,10 +689,12 @@ export class SignalEngine {
         for (let i = dayStartIdx; i < spot15m.length; i++) {
           const flipA = supertrendFlipAt(spot15m, i);
           const bbA = flipA ? null : (env.INCLUDE_BREAKOUTS === "true" ? dayHiLoBreakout(todayCandles, i - dayStartIdx) : null);
-          const swA = (flipA || bbA || env.SWING_SIGNALS_ENABLED !== "true" || dayAtr == null || !(dayAtr > 0) || candleEndIstMinutes(spot15m[i]!, this.timeZone) > SWING_OPTIONS_LAST_ENTRY_MIN)
+          const swA = (flipA || bbA || env.SWING_SIGNALS_ENABLED !== "true" || (symbol === "SENSEX" && env.SWING8_SENSEX_ENABLED !== "true") || dayAtr == null || !(dayAtr > 0) || candleEndIstMinutes(spot15m[i]!, this.timeZone) > SWING_OPTIONS_LAST_ENTRY_MIN)
             ? null
             : swingBreak8Confirmed(spot15m, i, dayAtr);
-          const a = flipA ?? bbA ?? swA;
+          const mom3A = (flipA || bbA || swA || env.MOM3_OPTION_SIGNALS_ENABLED !== "true") ? null : mom3Fire15m(spot15m, i);
+          const kcbbA = (flipA || bbA || swA || mom3A || env.KCBB_OPTION_SIGNALS_ENABLED !== "true") ? null : squeezeFire15m(spot15m, i);
+          const a = flipA ?? bbA ?? swA ?? mom3A ?? kcbbA;
           if (!a) continue;
           const fc = spot15m[i]!;
           // Range filter applies to flips only (breakout candles are large by nature)
@@ -583,8 +704,9 @@ export class SignalEngine {
           if (!isWithinEntryWindow(candleEnd, this.timeZone)) continue;
           if (!this.limiter.canEmit(altDateKey, symbol, ts)) continue;
           altAction = a;
-          altTriggerKind = flipA ? "supertrend" : bbA ? "breakout" : "swing8";
+          altTriggerKind = flipA ? "supertrend" : bbA ? "breakout" : swA ? "swing8" : mom3A ? "mom3" : "kcbb";
           triggerCandleTs = ts;
+          triggerIdx = i;
           catchUp = ts !== candleTs;
           break;
         }
@@ -607,15 +729,52 @@ export class SignalEngine {
         status.suppressedReason = "Signal qualified but is outside the 09:45–15:00 IST entry window.";
         return;
       }
+      if (env.MIDDAY_LULL_ENABLED === "true") {
+        const endMin = candleEndIstMinutes({ timestamp: triggerCandleTs } as Candle, this.timeZone);
+        if (endMin >= MIDDAY_LULL_START_MIN && endMin < MIDDAY_LULL_END_MIN) {
+          status.suppressedReason = "Midday lull: signal candle ends 13:00–14:00 IST — historically ~10% win rate, suppressed.";
+          return;
+        }
+      }
+      // Kill-switch: mute an engine after N consecutive realized losses.
+      const engineKey = altTriggerKind ?? env.STRATEGY_MODE;
+      if (env.ENGINE_KILL_ENABLED === "true") {
+        const streak = this.engineLossStreak(engineKey);
+        if (streak >= env.ENGINE_KILL_STREAK) {
+          status.suppressedReason = `Kill-switch: ${engineKey} has ${streak} consecutive losses — muted until a win.`;
+          return;
+        }
+      }
+      // Confluence gate: a second enabled engine must agree on direction at the
+      // trigger candle or the previous one, else the signal stays paper-only.
+      if (env.CONFLUENCE_GATE_ENABLED === "true" && altTriggerKind != null && triggerIdx >= 0
+        && !this.confluenceConfirmed(symbol, spot15m, triggerIdx, altAction === "BUY_CALL" ? 1 : -1, altTriggerKind, now)) {
+        status.suppressedReason = "Confluence gate: no second engine agreed on direction within ±1 candle — signal suppressed.";
+        return;
+      }
       const optionType = optionTypeFor(altAction);
       const option = await this.selectOption(symbol, optionType, spotIndicators15m.lastClose, now, futuresMaster);
       if (!option) {
         status.suppressedReason = "No liquid option contract passed spread/volume/OI/quote-age checks.";
         return;
       }
+      // Expiry guard: expiry day (DTE=0) blocks swing8 only — worst theta for
+      // the highest-frequency engine; ST/mom3/kcbb still allowed. Expiry-eve
+      // (DTE=1) allows only ST flips (higher conviction).
+      if (env.EXPIRY_EVE_SKIP_ENABLED === "true" && option.expiry) {
+        const dte = Math.round((Date.parse(`${option.expiry}T00:00:00Z`) - Date.parse(`${istDateKey(now, this.timeZone)}T00:00:00Z`)) / 86400000);
+        if (dte <= 0 && altTriggerKind === "swing8") {
+          status.suppressedReason = `Expiry-day guard: swing8 suppressed on ${option.tradingsymbol} expiry day — theta risk too high for this engine.`;
+          return;
+        }
+        if (dte === 1 && altTriggerKind !== "supertrend") {
+          status.suppressedReason = `Expiry-eve guard: ${option.tradingsymbol} expires tomorrow — only ST flips allowed on expiry-eve.`;
+          return;
+        }
+      }
       const decision: SignalDecision = {
         action: altAction, regime: "UNCLEAR", score: 0,
-        reasons: [`STRATEGY_MODE=${env.STRATEGY_MODE} — ${altTriggerKind === "swing8" ? "Swing break(8) confirmed — early-trend entry" : altTriggerKind === "breakout" ? "day high/low breakout" : env.STRATEGY_MODE === "vwap" ? "VWAP reclaim" : env.STRATEGY_MODE === "gapfade" ? "gap-fade" : env.STRATEGY_MODE === "supertrend" ? "15m Supertrend(14,3) flip" : env.STRATEGY_MODE === "combo-regime" ? "regime combo (calm=gap-fade / trend=late VWAP)" : "combo (gap-fade / late VWAP)"} entry`],
+        reasons: [`STRATEGY_MODE=${env.STRATEGY_MODE} — ${altTriggerKind === "swing8" ? "Swing break(8) confirmed — early-trend entry" : altTriggerKind === "breakout" ? "day high/low breakout" : altTriggerKind === "mom3" ? "MOM3 — 3 consecutive 15m closes outside KC squeeze" : altTriggerKind === "kcbb" ? "KCBB — BB/Keltner squeeze-fire" : env.STRATEGY_MODE === "vwap" ? "VWAP reclaim" : env.STRATEGY_MODE === "gapfade" ? "gap-fade" : env.STRATEGY_MODE === "supertrend" ? "15m Supertrend(14,3) flip" : env.STRATEGY_MODE === "combo-regime" ? "regime combo (calm=gap-fade / trend=late VWAP)" : "combo (gap-fade / late VWAP)"} entry`],
         rejectedReasons: [],
       };
       if (catchUp) decision.reasons.push(`Late catch-up: flip detected on candle ${triggerCandleTs} (engine was not evaluating at that time). Verify the move is still valid before entering.`);
@@ -642,6 +801,7 @@ export class SignalEngine {
       this.limiter.markPositionOpen(symbol);
       status.suppressedReason = null;
       void this.notify(signal);
+      void this.maybeAutoTrade(signal);
       return;
     }
 
@@ -692,6 +852,35 @@ export class SignalEngine {
     this.limiter.markPositionOpen(symbol);
     status.suppressedReason = null;
     void this.notify(signal);
+    void this.maybeAutoTrade(signal);
+  }
+
+  /**
+   * Auto-trade entry path (disabled by default). Runs only after every signal
+   * gate has passed and the signal is stored as CANDIDATE. Places a bounded
+   * LIMIT order via Kite when AUTO_TRADE_ENABLED + engine allowlist + daily
+   * cap + live-order flags all pass. Exits remain manual until phase 2.
+   */
+  private async maybeAutoTrade(signal: TradingSignal): Promise<void> {
+    if (!this.orderBook) return;
+    const todayKey = istDateKey(new Date(), this.timeZone);
+    const gate = autoTradeGate(signal, this.orderBook.forDate(todayKey).length);
+    if (!gate.allowed) return;
+    const result = await placeAutoOrder(signal, this.credentials, this.orderBook);
+    if ("orderId" in result) {
+      try {
+        this.store.recordOrderPlacement(signal.id, result.orderId);
+      } catch {
+        // Order exists at the broker but the store write failed — surface it loudly.
+        void this.telegram?.send(`🚨 AUTO-TRADE ORDER PLACED but local record failed: ${signal.option?.tradingsymbol} order ${result.orderId}. Reconcile manually in Kite.`);
+        return;
+      }
+      void this.telegram?.send(`🤖 AUTO-ORDER PLACED — ${signal.symbol} ${signal.action} ${signal.option?.tradingsymbol}\nKite order ${result.orderId} | LIMIT ₹${signal.entryLimitPrice?.toFixed(2)} x${signal.quantity} | engine=${signal.engine}\nManage exits manually in Kite until auto-exit ships.`);
+      return;
+    }
+    // Order failed — signal stays CANDIDATE so manual approval is still possible.
+    signal.reasons.push(`Auto-trade order failed: ${result.error.slice(0, 200)} — manual execution still available.`);
+    void this.telegram?.send(`⚠️ AUTO-TRADE FAILED — ${signal.symbol} ${signal.action}\n${result.error.slice(0, 300)}\nSignal remains available for manual entry.`);
   }
 
   /** Nifty 50 stock scan: once per completed 15m candle, ST(14,3) flip -> BUY/SELL alert. */
@@ -712,17 +901,145 @@ export class SignalEngine {
 
   /** BB20x2.5 breakout scan: secondary signal tier, independent slot, paper-tracked. */
   private async maybeBBScan(now: Date): Promise<void> {
+    if (env.BB_TIER_ENABLED !== "true") return;
     if (!this.telegram?.isConfigured || !kiteConfigured()) return;
-    if (!isMarketOpen(now, this.timeZone)) return;
+    if (!isMarketOpen(now, this.timeZone)) { this.bbScanSlot = -1; return; }
     const hm = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
     const [hh, mm] = hm.split(":").map(Number);
     const mins = (hh ?? 0) * 60 + (mm ?? 0);
     if (mins % 15 < 2) return;
     const slot = Math.floor(mins / 15);
-    if (slot === this.stockScanSlot) return; // reuse stock slot to sync
+    if (slot === this.bbScanSlot) return;
+    this.bbScanSlot = slot;
     const todayKey = istDateKey(now, this.timeZone);
     if (this.bbPaperDateKey !== todayKey) { this.bbSeen.clear(); this.bbPaper.clear(); this.bbPaperClosed.length = 0; this.bbPaperDateKey = todayKey; }
     void this.scanBBBreakouts(now).catch(() => {});
+  }
+
+  /** KCBB scan: BB(20,2)-inside-KC(EMA20,ATR10x2) squeeze-fire on 15m (paper tier). */
+  private async maybeKCBScan(now: Date): Promise<void> {
+    if (env.KCBB_TIER_ENABLED !== "true") return;
+    if (!this.telegram?.isConfigured || !kiteConfigured()) return;
+    if (!isMarketOpen(now, this.timeZone)) { this.kcbbScanSlot = -1; return; }
+    const hm = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+    const [hh, mm] = hm.split(":").map(Number);
+    const mins = (hh ?? 0) * 60 + (mm ?? 0);
+    if (mins % 15 < 2) return;
+    const slot = Math.floor(mins / 15);
+    if (slot === this.kcbbScanSlot) return;
+    this.kcbbScanSlot = slot;
+    const todayKey = istDateKey(now, this.timeZone);
+    if (this.bbKCPaperDateKey !== todayKey) { this.bbKCSeen.clear(); this.bbKCPaper.clear(); this.bbKCPaperClosed.length = 0; this.bbKCPaperDateKey = todayKey; }
+    void this.scanKCBreakouts(now).catch(() => {});
+  }
+
+  /** MOM3 scan: 3 consecutive same-direction 15m closes outside KC squeeze (paper tier). */
+  private async maybeMom3Scan(now: Date): Promise<void> {
+    if (env.MOM3_TIER_ENABLED !== "true") return;
+    if (!this.telegram?.isConfigured || !kiteConfigured()) return;
+    if (!isMarketOpen(now, this.timeZone)) { this.mom3ScanSlot = -1; return; }
+    const hm = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+    const [hh, mm] = hm.split(":").map(Number);
+    const mins = (hh ?? 0) * 60 + (mm ?? 0);
+    if (mins % 15 < 2) return;
+    const slot = Math.floor(mins / 15);
+    if (slot === this.mom3ScanSlot) return;
+    this.mom3ScanSlot = slot;
+    const todayKey = istDateKey(now, this.timeZone);
+    if (this.mom3PaperDateKey !== todayKey) { this.mom3Seen.clear(); this.mom3Paper.clear(); this.mom3PaperClosed.length = 0; this.mom3PaperDateKey = todayKey; }
+    void this.scanMom3Breakouts(now).catch(() => {});
+  }
+
+  private async scanMom3Breakouts(now: Date): Promise<void> {
+    if (!this.telegram) return;
+    const from = new Date(now.getTime() - 30 * 86400e3);
+    const signals: { sym: string; action: string; price: number; sl: number; tgt: number }[] = [];
+    for (const symbol of SYMBOLS) {
+      try {
+        const series = await this.fetchSpotSeries(symbol, from, now);
+        if (series.length < 45) continue;
+        const key = `${symbol}:${series.at(-1)!.timestamp}`;
+        if (this.mom3Seen.has(key)) continue;
+        const action = mom3Fire15m(series, series.length - 1);
+        if (!action) continue;
+        this.mom3Seen.add(key);
+        const last = series.at(-1)!;
+        const atr14 = atr(series.slice(-60)) ?? 0;
+        const dir = action === "BUY_CALL" ? 1 : -1;
+        const stopDist = 1.5 * atr14;
+        signals.push({
+          sym: symbol, action, price: last.close,
+          sl: Number((last.close - dir * stopDist).toFixed(2)),
+          tgt: Number((last.close + dir * 1.5 * stopDist).toFixed(2)),
+        });
+        this.mom3Paper.set(key, { sym: symbol, action, entry: last.close, sl: Number((last.close - dir * stopDist).toFixed(2)), tgt: Number((last.close + dir * 1.5 * stopDist).toFixed(2)), entryTs: last.timestamp, status: "OPEN", pnlPct: null });
+        this.persistPaperState();
+      } catch {
+        // non-fatal
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (signals.length) {
+      const hmNow = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+      const lines = signals.map((s) => `${s.action} ${s.sym} @${s.price.toFixed(2)} SL ${s.sl} T1 ${s.tgt}`);
+      await this.telegram.sendPaper(`🟠 MOM3-MOMENTUM — ${signals.length} signal(s), scan ~${hmNow} IST\n${lines.join("\n")}\n3 consecutive 15m closes, outside KC squeeze | paper-tracked | verify contract before entry`);
+    }
+    for (const symbol of SYMBOLS) {
+      const pt = [...this.mom3Paper.values()].find((t) => t.sym === symbol && t.status === "OPEN");
+      if (!pt) continue;
+      try {
+        const series = await this.fetchSpotSeries(symbol, from, now);
+        this.settlePaperTrade(pt, series, "MOM3");
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+
+  private async scanKCBreakouts(now: Date): Promise<void> {
+    if (!this.telegram) return;
+    const from = new Date(now.getTime() - 30 * 86400e3);
+    const signals: { sym: string; action: string; price: number; sl: number; tgt: number }[] = [];
+    for (const symbol of SYMBOLS) {
+      try {
+        const series = await this.fetchSpotSeries(symbol, from, now);
+        if (series.length < 45) continue;
+        const key = `${symbol}:${series.at(-1)!.timestamp}`;
+        if (this.bbKCSeen.has(key)) continue;
+        const action = squeezeFire15m(series, series.length - 1);
+        if (!action) continue;
+        this.bbKCSeen.add(key);
+        const last = series.at(-1)!;
+        const atr14 = atr(series.slice(-60)) ?? 0;
+        const dir = action === "BUY_CALL" ? 1 : -1;
+        const stopDist = 1.5 * atr14;
+        signals.push({
+          sym: symbol, action, price: last.close,
+          sl: Number((last.close - dir * stopDist).toFixed(2)),
+          tgt: Number((last.close + dir * 1.5 * stopDist).toFixed(2)),
+        });
+        this.bbKCPaper.set(key, { sym: symbol, action, entry: last.close, sl: Number((last.close - dir * stopDist).toFixed(2)), tgt: Number((last.close + dir * 1.5 * stopDist).toFixed(2)), entryTs: last.timestamp, status: "OPEN", pnlPct: null });
+        this.persistPaperState();
+      } catch {
+        // non-fatal
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (signals.length) {
+      const hmNow = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+      const lines = signals.map((s) => `${s.action} ${s.sym} @${s.price.toFixed(2)} SL ${s.sl} T1 ${s.tgt}`);
+      await this.telegram.sendPaper(`🟣 KCBB-SQUEEZE — ${signals.length} signal(s), scan ~${hmNow} IST\n${lines.join("\n")}\nBB(20,2) squeeze-fire out of KC(EMA20,ATR10x2) | paper-tracked | verify contract before entry`);
+    }
+    for (const symbol of SYMBOLS) {
+      const pt = [...this.bbKCPaper.values()].find((t) => t.sym === symbol && t.status === "OPEN");
+      if (!pt) continue;
+      try {
+        const series = await this.fetchSpotSeries(symbol, from, now);
+        this.settlePaperTrade(pt, series, "KCBB");
+      } catch {
+        // non-fatal
+      }
+    }
   }
 
   /** POC scan: volume-based level testing on NIFTY/SENSEX (options + futures). */
@@ -773,7 +1090,7 @@ export class SignalEngine {
         // Price filter: only include stocks below ₹100
         if (series.at(-1)!.close >= 100) continue;
         const pt = [...this.stockPaper.values()].find((t) => t.sym === sym && t.status === "OPEN");
-        if (pt) this.updateStockPaper(pt, series);
+        if (pt) this.settlePaperTrade(pt, series, "STOCK");
         const cur = series.at(-1)!;
         const end = new Date(Date.parse(cur.timestamp) + 15 * 60_000);
         if (!isWithinEntryWindow(end, this.timeZone)) continue;
@@ -831,54 +1148,19 @@ export class SignalEngine {
           ? `${f.action} ${f.sym} @${f.price.toFixed(2)} SL ${f.sl} T1 ${f.tgt} → ${opt.tradingsymbol} (₹${opt.strike} ${opt.optionType}, exp ${opt.expiry.slice(5)})`
           : `${f.action} ${f.sym} @${f.price.toFixed(2)} SL ${f.sl} T1 ${f.tgt} — no liquid option`);
       }
-      await this.telegram.send(`📈 STOCK SIGNALS — ${flips.length} flip(s), scan ~${hmNow} IST\n${lines.join("\n")}\nST(14,3) on 15m | manual execution, verify contract & lot size`);
+      await this.telegram.sendPaper(`📈 STOCK SIGNALS — ${flips.length} flip(s), scan ~${hmNow} IST\n${lines.join("\n")}\nST(14,3) on 15m | manual execution, verify contract & lot size`);
     }
   }
 
   /** Paper-trade an open stock signal against its SL/T1 levels until exit or EOD. */
-  private updateStockPaper(pt: StockPaperTrade, series: Candle[]): void {
-    const dir = pt.action === "BUY" ? 1 : -1;
-    const after = series.filter((c) => Date.parse(c.timestamp) > Date.parse(pt.entryTs));
-    for (const c of after) {
-      const hitSl = dir === 1 ? c.low <= pt.sl : c.high >= pt.sl;
-      const hitTgt = dir === 1 ? c.high >= pt.tgt : c.low <= pt.tgt;
-      if (hitSl) { pt.status = "LOSS"; pt.exit = pt.sl; pt.pnlPct = (dir * (pt.sl - pt.entry) / pt.entry) * 100; break; }
-      if (hitTgt) { pt.status = "WIN"; pt.exit = pt.tgt; pt.pnlPct = (dir * (pt.tgt - pt.entry) / pt.entry) * 100; break; }
-    }
-    if (pt.status === "OPEN") {
-      const last = series.at(-1)!;
-      const end = new Date(Date.parse(last.timestamp) + 15 * 60_000);
-      const closeMin = getFoCloseTime(end, this.timeZone, false);
-      const hm = end.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
-      const [hh, mm] = hm.split(":").map(Number);
-      if ((hh ?? 0) * 60 + (mm ?? 0) >= closeMin) {
-        pt.status = "EOD";
-        pt.exit = last.close;
-        pt.pnlPct = (dir * (last.close - pt.entry) / pt.entry) * 100;
-      }
-    }
-    if (pt.status !== "OPEN" && pt.pnlPct != null && this.telegram) {
-      const icon = pt.status === "WIN" ? "✅" : pt.status === "LOSS" ? "❌" : "⏹";
-      void this.telegram.send(`${icon} STOCK PAPER ${pt.status} ${pt.sym} ${pt.action} @${pt.entry.toFixed(2)} → ${pt.exit!.toFixed(2)} | ${pt.pnlPct >= 0 ? "+" : ""}${pt.pnlPct.toFixed(2)}%`);
-      this.stockPaperClosed.push({ ...pt });
-      this.paperLog?.record("STOCK", pt, this.timeZone);
-      for (const [k, v] of this.stockPaper) if (v === pt) this.stockPaper.delete(k);
-      this.persistPaperState();
-    }
-  }
-
   /** BB20x2.5 breakout scan: secondary signal tier on NIFTY/SENSEX. */
   private async scanBBBreakouts(now: Date): Promise<void> {
     if (!this.telegram) return;
     const from = new Date(now.getTime() - 30 * 86400e3);
     const signals: { sym: string; action: string; price: number; sl: number; tgt: number }[] = [];
     for (const symbol of SYMBOLS) {
-      const spotEx = SPOT_EXCHANGE[symbol];
-      const [spotMaster] = await Promise.all([getInstruments(this.credentials, spotEx)]);
-      const index = resolveIndexInstrument(spotMaster, symbol);
       try {
-        const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "15minute", from, now, false, this.timeZone);
-        const series = completedCandles(raw.map(toCandle), 15, now);
+        const series = await this.fetchSpotSeries(symbol, from, now);
         if (series.length < 25) continue;
         const key = `${symbol}:${series.at(-1)!.timestamp}`;
         if (this.bbSeen.has(key)) continue;
@@ -904,66 +1186,32 @@ export class SignalEngine {
     if (signals.length) {
       const hmNow = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
       const lines = signals.map((s) => `${s.action} ${s.sym} @${s.price.toFixed(2)} SL ${s.sl} T1 ${s.tgt}`);
-      await this.telegram.send(`🟡 BB-BREAKOUT — ${signals.length} signal(s), scan ~${hmNow} IST\n${lines.join("\n")}\nBB(20,2.5) band breakout | secondary tier, paper-tracked | verify contract before entry`);
+      await this.telegram.sendPaper(`🟡 BB-BREAKOUT — ${signals.length} signal(s), scan ~${hmNow} IST\n${lines.join("\n")}\nBB(20,2.5) band breakout | secondary tier, paper-tracked | verify contract before entry`);
     }
     // Update BB paper trades against updated series
     for (const symbol of SYMBOLS) {
       const pt = [...this.bbPaper.values()].find((t) => t.sym === symbol && t.status === "OPEN");
       if (!pt) continue;
-      const spotEx = SPOT_EXCHANGE[symbol];
-      const [spotMaster] = await Promise.all([getInstruments(this.credentials, spotEx)]);
-      const index = resolveIndexInstrument(spotMaster, symbol);
       try {
-        const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "15minute", from, now, false, this.timeZone);
-        const series = completedCandles(raw.map(toCandle), 15, now);
-        this.updateBBPaper(pt, series);
+        const series = await this.fetchSpotSeries(symbol, from, now);
+        this.settlePaperTrade(pt, series, "BB");
       } catch {
         // non-fatal
       }
     }
   }
 
-  private updateBBPaper(pt: StockPaperTrade, series: Candle[]): void {
-    const dir = pt.action === "BUY_CALL" ? 1 : -1;
-    const after = series.filter((c) => Date.parse(c.timestamp) > Date.parse(pt.entryTs));
-    for (const c of after) {
-      const hitSl = dir === 1 ? c.low <= pt.sl : c.high >= pt.sl;
-      const hitTgt = dir === 1 ? c.high >= pt.tgt : c.low <= pt.tgt;
-      if (hitSl) { pt.status = "LOSS"; pt.exit = pt.sl; pt.pnlPct = (dir * (pt.sl - pt.entry) / pt.entry) * 100; break; }
-      if (hitTgt) { pt.status = "WIN"; pt.exit = pt.tgt; pt.pnlPct = (dir * (pt.tgt - pt.entry) / pt.entry) * 100; break; }
-    }
-    if (pt.status === "OPEN") {
-      const last = series.at(-1)!;
-      const end = new Date(Date.parse(last.timestamp) + 15 * 60_000);
-      const closeMin = getFoCloseTime(end, this.timeZone, false);
-      const hm = end.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
-      const [hh, mm] = hm.split(":").map(Number);
-      if ((hh ?? 0) * 60 + (mm ?? 0) >= closeMin) {
-        pt.status = "EOD";
-        pt.exit = last.close;
-        pt.pnlPct = (dir * (last.close - pt.entry) / pt.entry) * 100;
-      }
-    }
-    if (pt.status !== "OPEN" && pt.pnlPct != null && this.telegram) {
-      const icon = pt.status === "WIN" ? "✅" : pt.status === "LOSS" ? "❌" : "⏹";
-      void this.telegram.send(`${icon} BB PAPER ${pt.status} ${pt.sym} ${pt.action} @${pt.entry.toFixed(2)} → ${pt.exit!.toFixed(2)} | ${pt.pnlPct >= 0 ? "+" : ""}${pt.pnlPct.toFixed(2)}%`);
-      this.bbPaperClosed.push({ ...pt });
-      this.paperLog?.record("BB", pt, this.timeZone);
-      for (const [k, v] of this.bbPaper) if (v === pt) this.bbPaper.delete(k);
-      this.persistPaperState();
-    }
-  }
-
   /** Swing-break N=8 scan: early-trend tier on NIFTY/SENSEX options, paper-tracked. */
   private async maybeSwingScan(now: Date): Promise<void> {
-    if (env.SWING_SIGNALS_ENABLED !== "true" || !this.telegram?.isConfigured || !kiteConfigured()) return;
-    if (!isMarketOpen(now, this.timeZone)) return;
+    if (env.SWING_TIER_ENABLED !== "true" || !this.telegram?.isConfigured || !kiteConfigured()) return;
+    if (!isMarketOpen(now, this.timeZone)) { this.swingScanSlot = -1; return; }
     const hm = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
     const [hh, mm] = hm.split(":").map(Number);
     const mins = (hh ?? 0) * 60 + (mm ?? 0);
     if (mins % 15 < 2) return;
     const slot = Math.floor(mins / 15);
-    if (slot === this.stockScanSlot) return; // reuse stock slot to sync
+    if (slot === this.swingScanSlot) return;
+    this.swingScanSlot = slot;
     const todayKey = istDateKey(now, this.timeZone);
     if (this.swingPaperDateKey !== todayKey) { this.swingSeen.clear(); this.swingPaper.clear(); this.swingPaperClosed.length = 0; this.swingPaperDateKey = todayKey; }
     void this.scanSwingBreaks(now).catch(() => {});
@@ -974,12 +1222,8 @@ export class SignalEngine {
     const from = new Date(now.getTime() - 30 * 86400e3);
     const signals: { sym: string; action: string; price: number; sl: number; tgt: number }[] = [];
     for (const symbol of SYMBOLS) {
-      const spotEx = SPOT_EXCHANGE[symbol];
-      const [spotMaster] = await Promise.all([getInstruments(this.credentials, spotEx)]);
-      const index = resolveIndexInstrument(spotMaster, symbol);
       try {
-        const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "15minute", from, now, false, this.timeZone);
-        const series = completedCandles(raw.map(toCandle), 15, now);
+        const series = await this.fetchSpotSeries(symbol, from, now);
         if (series.length < 25) continue;
         if (candleEndIstMinutes(series.at(-1)!, this.timeZone) > SWING_OPTIONS_LAST_ENTRY_MIN) continue;
         const key = `${symbol}:${series.at(-1)!.timestamp}`;
@@ -1009,181 +1253,18 @@ export class SignalEngine {
     if (signals.length) {
       const hmNow = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
       const lines = signals.map((s) => `${s.action} ${s.sym} @${s.price.toFixed(2)} SL ${s.sl} T1 ${s.tgt}`);
-      await this.telegram.send(`🟠 SWING8 — ${signals.length} signal(s), scan ~${hmNow} IST\n${lines.join("\n")}\nSwing break (8-candle high/low) | early-trend tier, paper-tracked | verify contract before entry`);
+      await this.telegram.sendPaper(`🟠 SWING8 — ${signals.length} signal(s), scan ~${hmNow} IST\n${lines.join("\n")}\nSwing break (8-candle high/low) | early-trend tier, paper-tracked | verify contract before entry`);
     }
     // Update swing paper trades
     for (const symbol of SYMBOLS) {
       const pt = [...this.swingPaper.values()].find((t) => t.sym === symbol && t.status === "OPEN");
       if (!pt) continue;
-      const spotEx = SPOT_EXCHANGE[symbol];
-      const [spotMaster] = await Promise.all([getInstruments(this.credentials, spotEx)]);
-      const index = resolveIndexInstrument(spotMaster, symbol);
       try {
-        const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "15minute", from, now, false, this.timeZone);
-        const series = completedCandles(raw.map(toCandle), 15, now);
-        this.updateSwingPaper(pt, series);
+        const series = await this.fetchSpotSeries(symbol, from, now);
+        this.settlePaperTrade(pt, series, "SWING");
       } catch {
         // non-fatal
       }
-    }
-  }
-
-  private updateSwingPaper(pt: StockPaperTrade, series: Candle[]): void {
-    const dir = pt.action === "BUY_CALL" ? 1 : -1;
-    const after = series.filter((c) => Date.parse(c.timestamp) > Date.parse(pt.entryTs));
-    for (const c of after) {
-      const hitSl = dir === 1 ? c.low <= pt.sl : c.high >= pt.sl;
-      const hitTgt = dir === 1 ? c.high >= pt.tgt : c.low <= pt.tgt;
-      if (hitSl) { pt.status = "LOSS"; pt.exit = pt.sl; pt.pnlPct = (dir * (pt.sl - pt.entry) / pt.entry) * 100; break; }
-      if (hitTgt) { pt.status = "WIN"; pt.exit = pt.tgt; pt.pnlPct = (dir * (pt.tgt - pt.entry) / pt.entry) * 100; break; }
-    }
-    if (pt.status === "OPEN") {
-      const last = series.at(-1)!;
-      const end = new Date(Date.parse(last.timestamp) + 15 * 60_000);
-      const closeMin = getFoCloseTime(end, this.timeZone, false);
-      const hm = end.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
-      const [hh, mm] = hm.split(":").map(Number);
-      if ((hh ?? 0) * 60 + (mm ?? 0) >= closeMin) {
-        pt.status = "EOD";
-        pt.exit = last.close;
-        pt.pnlPct = (dir * (last.close - pt.entry) / pt.entry) * 100;
-      }
-    }
-    if (pt.status !== "OPEN" && pt.pnlPct != null && this.telegram) {
-      const icon = pt.status === "WIN" ? "✅" : pt.status === "LOSS" ? "❌" : "⏹";
-      void this.telegram.send(`${icon} SWING PAPER ${pt.status} ${pt.sym} ${pt.action} @${pt.entry.toFixed(2)} → ${pt.exit!.toFixed(2)} | ${pt.pnlPct >= 0 ? "+" : ""}${pt.pnlPct.toFixed(2)}%`);
-      this.swingPaperClosed.push({ ...pt });
-      this.paperLog?.record("SWING", pt, this.timeZone);
-      for (const [k, v] of this.swingPaper) if (v === pt) this.swingPaper.delete(k);
-      this.persistPaperState();
-    }
-  }
-
-  /** 3m early-entry tier: break of prior 8x15m high/low detected on 3m candles. */
-  private async maybeSwing3mScan(now: Date): Promise<void> {
-    if (env.SWING3M_ENABLED !== "true" || !this.telegram?.isConfigured || !kiteConfigured()) return;
-    if (!isMarketOpen(now, this.timeZone)) return;
-    const hm = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
-    const [hh, mm] = hm.split(":").map(Number);
-    const mins = (hh ?? 0) * 60 + (mm ?? 0);
-    const slot = Math.floor(mins / 3);
-    if (slot === this.swing3mScanSlot) return;
-    this.swing3mScanSlot = slot;
-    const todayKey = istDateKey(now, this.timeZone);
-    if (this.swing3mPaperDateKey !== todayKey) { this.swing3mScanSlot = -1; this.swing3mSeen.clear(); this.swing3mPaper.clear(); this.swing3mPaperClosed.length = 0; this.swing3mPaperDateKey = todayKey; }
-    void this.scanSwing3mBreaks(now).catch(() => {});
-  }
-
-  private async scanSwing3mBreaks(now: Date): Promise<void> {
-    if (!this.telegram) return;
-    const from = new Date(now.getTime() - 7 * 86400e3);
-    const signals: { sym: string; action: string; price: number; sl: number; tgt: number }[] = [];
-    const openSeries = new Map<string, Candle[]>();
-    for (const symbol of SYMBOLS) {
-      const spotEx = SPOT_EXCHANGE[symbol];
-      const [spotMaster] = await Promise.all([getInstruments(this.credentials, spotEx)]);
-      const index = resolveIndexInstrument(spotMaster, symbol);
-      try {
-        const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "3minute", from, now, false, this.timeZone);
-        const m3 = completedCandles(raw.map(toCandle), 3, now);
-        if (m3.length < 60) continue;
-        const s15 = resampleTo15m(m3, 3, this.timeZone);
-        if (s15.length < 70) continue;
-        openSeries.set(symbol, m3);
-        const last = m3.at(-1)!;
-        const key = `${symbol}:${last.timestamp}`;
-        if (this.swing3mSeen.has(key)) continue;
-        // one open swing3m position per symbol (matches backtest's sequential rule)
-        if ([...this.swing3mPaper.values()].some((t) => t.sym === symbol && t.status === "OPEN")) continue;
-        // locate the (possibly forming) 15m bucket containing the last 3m candle
-        const lastEnd = Date.parse(last.timestamp) + 3 * 60_000;
-        // Match the backtest: entries only inside the 09:45–15:15 IST window,
-        // evaluated on the signal candle's completion time.
-        if (!isWithinEntryWindow(new Date(lastEnd), this.timeZone)) continue;
-        let bucketIdx = -1;
-        for (let i = s15.length - 1; i >= 0; i--) {
-          const s = s15[i]!;
-          const sStart = Date.parse(s.timestamp);
-          if (lastEnd > sStart && lastEnd <= sStart + 15 * 60_000) { bucketIdx = i; break; }
-          if (sStart + 15 * 60_000 <= lastEnd - 15 * 60_000) break;
-        }
-        if (bucketIdx < 9) continue;
-        const prior = s15.slice(bucketIdx - 8, bucketIdx);
-        if (prior.length < 8) continue;
-        const runHi = Math.max(...prior.map((x) => x.high));
-        const runLo = Math.min(...prior.map((x) => x.low));
-        const close = last.close;
-        const action: "BUY_CALL" | "BUY_PUT" | null = close > runHi ? "BUY_CALL" : close < runLo ? "BUY_PUT" : null;
-        if (!action) continue;
-        this.swing3mSeen.add(key);
-        const atr14 = atr(s15.slice(-60)) ?? 0;
-        if (!(atr14 > 0)) continue;
-        const dir = action === "BUY_CALL" ? 1 : -1;
-        const stopDist = 1.5 * atr14;
-        signals.push({
-          sym: symbol, action, price: close,
-          sl: Number((close - dir * stopDist).toFixed(2)),
-          tgt: Number((close + dir * 1.5 * stopDist).toFixed(2)),
-        });
-        this.swing3mPaper.set(key, { sym: symbol, action, entry: close, sl: Number((close - dir * stopDist).toFixed(2)), tgt: Number((close + dir * 1.5 * stopDist).toFixed(2)), entryTs: last.timestamp, status: "OPEN", pnlPct: null });
-        this.persistPaperState();
-      } catch {
-        // non-fatal
-      }
-      await new Promise((r) => setTimeout(r, 250));
-    }
-    if (signals.length) {
-      const hmNow = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
-      const lines = signals.map((s) => `${s.action} ${s.sym} @${s.price.toFixed(2)} SL ${s.sl} T1 ${s.tgt}`);
-      await this.telegram.send(`🔷 SWING3M — ${signals.length} signal(s), scan ~${hmNow} IST\n${lines.join("\n")}\n8x15m level break on 3m candles | earliest-entry tier, paper-tracked | verify contract before entry`);
-    }
-    // Update open 3m paper trades on fresh 3m series
-    for (const symbol of SYMBOLS) {
-      const pt = [...this.swing3mPaper.values()].find((t) => t.sym === symbol && t.status === "OPEN");
-      if (!pt) continue;
-      const series = openSeries.get(symbol);
-      if (series?.length) this.updateSwing3mPaper(pt, series);
-      else {
-        // series not fetched this scan (no new signal) — fetch for exit tracking
-        const spotEx = SPOT_EXCHANGE[symbol];
-        const [spotMaster] = await Promise.all([getInstruments(this.credentials, spotEx)]);
-        const index = resolveIndexInstrument(spotMaster, symbol);
-        try {
-          const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "3minute", from, now, false, this.timeZone);
-          this.updateSwing3mPaper(pt, completedCandles(raw.map(toCandle), 3, now));
-        } catch { /* non-fatal */ }
-      }
-    }
-  }
-
-  private updateSwing3mPaper(pt: StockPaperTrade, series: Candle[]): void {
-    const dir = pt.action === "BUY_CALL" ? 1 : -1;
-    const after = series.filter((c) => Date.parse(c.timestamp) > Date.parse(pt.entryTs));
-    for (const c of after) {
-      const hitSl = dir === 1 ? c.low <= pt.sl : c.high >= pt.sl;
-      const hitTgt = dir === 1 ? c.high >= pt.tgt : c.low <= pt.tgt;
-      if (hitSl) { pt.status = "LOSS"; pt.exit = pt.sl; pt.pnlPct = (dir * (pt.sl - pt.entry) / pt.entry) * 100; break; }
-      if (hitTgt) { pt.status = "WIN"; pt.exit = pt.tgt; pt.pnlPct = (dir * (pt.tgt - pt.entry) / pt.entry) * 100; break; }
-    }
-    if (pt.status === "OPEN") {
-      const last = series.at(-1)!;
-      const end = new Date(Date.parse(last.timestamp) + 3 * 60_000);
-      const closeMin = getFoCloseTime(end, this.timeZone, false);
-      const hm = end.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
-      const [hh, mm] = hm.split(":").map(Number);
-      if ((hh ?? 0) * 60 + (mm ?? 0) >= closeMin) {
-        pt.status = "EOD";
-        pt.exit = last.close;
-        pt.pnlPct = (dir * (last.close - pt.entry) / pt.entry) * 100;
-      }
-    }
-    if (pt.status !== "OPEN" && pt.pnlPct != null && this.telegram) {
-      const icon = pt.status === "WIN" ? "✅" : pt.status === "LOSS" ? "❌" : "⏹";
-      void this.telegram.send(`${icon} SWING3M PAPER ${pt.status} ${pt.sym} ${pt.action} @${pt.entry.toFixed(2)} → ${pt.exit!.toFixed(2)} | ${pt.pnlPct >= 0 ? "+" : ""}${pt.pnlPct.toFixed(2)}%`);
-      this.swing3mPaperClosed.push({ ...pt });
-      this.paperLog?.record("SWING3M", pt, this.timeZone);
-      for (const [k, v] of this.swing3mPaper) if (v === pt) this.swing3mPaper.delete(k);
-      this.persistPaperState();
     }
   }
 
@@ -1228,7 +1309,7 @@ export class SignalEngine {
     if (signals.length) {
       const hmNow = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
       const lines = signals.map((s) => `${s.action} ${s.sym} FUT @${s.price.toFixed(2)} SL ${s.sl} T1 ${s.tgt}`);
-      await this.telegram.send(`🔵 FUTURES — ${signals.length} signal(s), scan ~${hmNow} IST\n${lines.join("\n")}\nST+BB+SWING8 on futures | no theta | paper-tracked | verify lot size before entry`);
+      await this.telegram.sendPaper(`🔵 FUTURES — ${signals.length} signal(s), scan ~${hmNow} IST\n${lines.join("\n")}\nST+BB+SWING8 on futures | no theta | paper-tracked | verify lot size before entry`);
     }
     // Update futures paper trades
     for (const symbol of SYMBOLS) {
@@ -1240,7 +1321,7 @@ export class SignalEngine {
       try {
         const raw = await fetchHistoricalCandles(this.credentials, fut.instrumentToken, "15minute", from, now, true, this.timeZone);
         const series = completedCandles(raw.map(toCandle), 15, now);
-        this.updateFuturesPaper(pt, series);
+        this.settlePaperTrade(pt, series, "FUTURES", true);
       } catch {
         // non-fatal
       }
@@ -1252,12 +1333,8 @@ export class SignalEngine {
     const from = new Date(now.getTime() - 30 * 86400e3);
     const signals: { sym: string; action: string; price: number; sl: number; tgt: number; poc: number }[] = [];
     for (const symbol of SYMBOLS) {
-      const spotEx = SPOT_EXCHANGE[symbol];
-      const [spotMaster] = await Promise.all([getInstruments(this.credentials, spotEx)]);
-      const index = resolveIndexInstrument(spotMaster, symbol);
       try {
-        const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "15minute", from, now, false, this.timeZone);
-        const series = completedCandles(raw.map(toCandle), 15, now);
+        const series = await this.fetchSpotSeries(symbol, from, now);
         if (series.length < 25) continue;
         const atr14 = atr(series.slice(-60)) ?? 0;
         const key = `${symbol}:${series.at(-1)!.timestamp}`;
@@ -1285,19 +1362,15 @@ export class SignalEngine {
     if (signals.length) {
       const hmNow = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
       const lines = signals.map((s) => `${s.action} ${s.sym} POC @${s.price.toFixed(2)} POC=${s.poc.toFixed(0)} SL ${s.sl} T1 ${s.tgt}`);
-      await this.telegram.send(`🟣 POC — ${signals.length} signal(s), scan ~${hmNow} IST\n${lines.join("\n")}\nPOC volume level test | paper-tracked | verify lot size before entry`);
+      await this.telegram.sendPaper(`🟣 POC — ${signals.length} signal(s), scan ~${hmNow} IST\n${lines.join("\n")}\nPOC volume level test | paper-tracked | verify lot size before entry`);
     }
     // Update POC paper trades
     for (const symbol of SYMBOLS) {
       const pt = [...this.pocPaper.values()].find((t) => t.sym === symbol && t.status === "OPEN");
       if (!pt) continue;
-      const spotEx = SPOT_EXCHANGE[symbol];
-      const [spotMaster] = await Promise.all([getInstruments(this.credentials, spotEx)]);
-      const index = resolveIndexInstrument(spotMaster, symbol);
       try {
-        const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "15minute", from, now, false, this.timeZone);
-        const series = completedCandles(raw.map(toCandle), 15, now);
-        this.updatePOCPaper(pt, series);
+        const series = await this.fetchSpotSeries(symbol, from, now);
+        this.settlePaperTrade(pt, series, "POC");
       } catch {
         // non-fatal
       }
@@ -1309,12 +1382,8 @@ export class SignalEngine {
     const from = new Date(now.getTime() - 30 * 86400e3);
     const signals: { sym: string; action: string; price: number; sl: number; tgt: number; poc: number }[] = [];
     for (const symbol of SYMBOLS) {
-      const spotEx = SPOT_EXCHANGE[symbol];
-      const [spotMaster] = await Promise.all([getInstruments(this.credentials, spotEx)]);
-      const index = resolveIndexInstrument(spotMaster, symbol);
       try {
-        const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "15minute", from, now, false, this.timeZone);
-        const series = completedCandles(raw.map(toCandle), 15, now);
+        const series = await this.fetchSpotSeries(symbol, from, now);
         if (series.length < 25) continue;
         const atr14 = atr(series.slice(-60)) ?? 0;
         const key = `${symbol}:${series.at(-1)!.timestamp}`;
@@ -1342,85 +1411,18 @@ export class SignalEngine {
     if (signals.length) {
       const hmNow = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
       const lines = signals.map((s) => `${s.action} ${s.sym} POC @${s.price.toFixed(2)} POC=${s.poc.toFixed(0)} SL ${s.sl} T1 ${s.tgt}`);
-      await this.telegram.send(`🟣 POC OPTIONS — ${signals.length} signal(s), scan ~${hmNow} IST\n${lines.join("\n")}\nPOC volume level test | paper-tracked | verify lot size before entry`);
+      await this.telegram.sendPaper(`🟣 POC OPTIONS — ${signals.length} signal(s), scan ~${hmNow} IST\n${lines.join("\n")}\nPOC volume level test | paper-tracked | verify lot size before entry`);
     }
     // Update POC paper trades
     for (const symbol of SYMBOLS) {
       const pt = [...this.pocPaper.values()].find((t) => t.sym === symbol && t.status === "OPEN");
       if (!pt) continue;
-      const spotEx = SPOT_EXCHANGE[symbol];
-      const [spotMaster] = await Promise.all([getInstruments(this.credentials, spotEx)]);
-      const index = resolveIndexInstrument(spotMaster, symbol);
       try {
-        const raw = await fetchHistoricalCandles(this.credentials, index.instrumentToken, "15minute", from, now, false, this.timeZone);
-        const series = completedCandles(raw.map(toCandle), 15, now);
-        this.updatePOCPaper(pt, series);
+        const series = await this.fetchSpotSeries(symbol, from, now);
+        this.settlePaperTrade(pt, series, "POC");
       } catch {
         // non-fatal
       }
-    }
-  }
-
-  private updateFuturesPaper(pt: StockPaperTrade, series: Candle[]): void {
-    const dir = pt.action === "BUY_CALL" ? 1 : -1;
-    const after = series.filter((c) => Date.parse(c.timestamp) > Date.parse(pt.entryTs));
-    for (const c of after) {
-      const hitSl = dir === 1 ? c.low <= pt.sl : c.high >= pt.sl;
-      const hitTgt = dir === 1 ? c.high >= pt.tgt : c.low <= pt.tgt;
-      if (hitSl) { pt.status = "LOSS"; pt.exit = pt.sl; pt.pnlPct = (dir * (pt.sl - pt.entry) / pt.entry) * 100; break; }
-      if (hitTgt) { pt.status = "WIN"; pt.exit = pt.tgt; pt.pnlPct = (dir * (pt.tgt - pt.entry) / pt.entry) * 100; break; }
-    }
-    if (pt.status === "OPEN") {
-      const last = series.at(-1)!;
-      const end = new Date(Date.parse(last.timestamp) + 15 * 60_000);
-      const isExpiryDay = isFoExpiryDay(end, this.timeZone, pt.sym as "NIFTY" | "SENSEX");
-      const closeMin = getFoCloseTime(end, this.timeZone, isExpiryDay);
-      const hm = end.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
-      const [hh, mm] = hm.split(":").map(Number);
-      if ((hh ?? 0) * 60 + (mm ?? 0) >= closeMin) {
-        pt.status = "EOD";
-        pt.exit = last.close;
-        pt.pnlPct = (dir * (last.close - pt.entry) / pt.entry) * 100;
-      }
-    }
-    if (pt.status !== "OPEN" && pt.pnlPct != null && this.telegram) {
-      const icon = pt.status === "WIN" ? "✅" : pt.status === "LOSS" ? "❌" : "⏹";
-      void this.telegram.send(`${icon} FUTURES PAPER ${pt.status} ${pt.sym} ${pt.action} @${pt.entry.toFixed(2)} → ${pt.exit!.toFixed(2)} | ${pt.pnlPct >= 0 ? "+" : ""}${pt.pnlPct.toFixed(2)}%`);
-      this.futuresPaperClosed.push({ ...pt });
-      this.paperLog?.record("FUTURES", pt, this.timeZone);
-      for (const [k, v] of this.futuresPaper) if (v === pt) this.futuresPaper.delete(k);
-      this.persistPaperState();
-    }
-  }
-
-  private updatePOCPaper(pt: StockPaperTrade, series: Candle[]): void {
-    const dir = pt.action === "BUY_CALL" ? 1 : -1;
-    const after = series.filter((c) => Date.parse(c.timestamp) > Date.parse(pt.entryTs));
-    for (const c of after) {
-      const hitSl = dir === 1 ? c.low <= pt.sl : c.high >= pt.sl;
-      const hitTgt = dir === 1 ? c.high >= pt.tgt : c.low <= pt.tgt;
-      if (hitSl) { pt.status = "LOSS"; pt.exit = pt.sl; pt.pnlPct = (dir * (pt.sl - pt.entry) / pt.entry) * 100; break; }
-      if (hitTgt) { pt.status = "WIN"; pt.exit = pt.tgt; pt.pnlPct = (dir * (pt.tgt - pt.entry) / pt.entry) * 100; break; }
-    }
-    if (pt.status === "OPEN") {
-      const last = series.at(-1)!;
-      const end = new Date(Date.parse(last.timestamp) + 15 * 60_000);
-      const closeMin = getFoCloseTime(end, this.timeZone, false);
-      const hm = end.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
-      const [hh, mm] = hm.split(":").map(Number);
-      if ((hh ?? 0) * 60 + (mm ?? 0) >= closeMin) {
-        pt.status = "EOD";
-        pt.exit = last.close;
-        pt.pnlPct = (dir * (last.close - pt.entry) / pt.entry) * 100;
-      }
-    }
-    if (pt.status !== "OPEN" && pt.pnlPct != null && this.telegram) {
-      const icon = pt.status === "WIN" ? "✅" : pt.status === "LOSS" ? "❌" : "⏹";
-      void this.telegram.send(`${icon} POC PAPER ${pt.status} ${pt.sym} ${pt.action} @${pt.entry.toFixed(2)} → ${pt.exit!.toFixed(2)} | ${pt.pnlPct >= 0 ? "+" : ""}${pt.pnlPct.toFixed(2)}%`);
-      this.pocPaperClosed.push({ ...pt });
-      this.paperLog?.record("POC", pt, this.timeZone);
-      for (const [k, v] of this.pocPaper) if (v === pt) this.pocPaper.delete(k);
-      this.persistPaperState();
     }
   }
 
@@ -1479,6 +1481,23 @@ export class SignalEngine {
     }
     lines.push("Watch: gap vs prev close at 09:15 open; signals on 15m Supertrend flips, entries 09:45–15:00 IST.");
     await this.telegram.send(lines.join("\n"));
+  }
+
+  /** Daily realized P&L report to Telegram once per day after market close (~15:25 IST). */
+  private async maybeEodPnlBrief(now: Date): Promise<void> {
+    if (!this.telegram?.isConfigured) return;
+    const hm = now.toLocaleTimeString("en-GB", { timeZone: this.timeZone, hour: "2-digit", minute: "2-digit", hour12: false });
+    const [hh, mm] = hm.split(":").map(Number);
+    const mins = (hh ?? 0) * 60 + (mm ?? 0);
+    if (mins < 15 * 60 + 25 || mins >= 16 * 60) return;
+    const todayKey = istDateKey(now, this.timeZone);
+    if (this.eodPnlKey === todayKey) return;
+    this.eodPnlKey = todayKey;
+    try {
+      await this.telegram.send(this.pnlReport());
+    } catch {
+      // non-fatal
+    }
   }
 
   /** Hourly market-trend brief to Telegram during market hours. */
@@ -1615,7 +1634,7 @@ export class SignalEngine {
         if (this.watchlistSeen.has(dedupeKey)) continue;
         this.watchlistSeen.add(dedupeKey);
         const px = todayCandles.at(-1)!.close;
-        await this.telegram.send(`WATCH ${symbol} ${action} @${px.toFixed(2)} — ${env.STRATEGY_MODE} trigger | watch-only, not a trade signal`);
+        await this.telegram.sendPaper(`WATCH ${symbol} ${action} @${px.toFixed(2)} — ${env.STRATEGY_MODE} trigger | watch-only, not a trade signal`);
       } catch {
         // per-stock failures are non-fatal
       }
@@ -1801,7 +1820,7 @@ export class SignalEngine {
       `Contract: ${signal.option?.exchange}:${signal.option?.tradingsymbol}`,
     ];
     try {
-      await this.telegram.send(lines.join("\n"));
+      await this.telegram.sendPaper(lines.join("\n"));
     } catch {
       // notification failure must not affect signal state
     }
@@ -1809,11 +1828,28 @@ export class SignalEngine {
 
   private async notify(signal: TradingSignal): Promise<void> {
     if (!this.telegram?.isConfigured) return;
+    const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     if (!signal.option) {
-      const lines = [
-        `📈 TradePulse ${signal.action} — ${signal.symbol} [${env.STRATEGY_MODE}]`,
-        `Entry ~${signal.entryLimitPrice} | SL ~${signal.underlyingStopLevel ?? "—"} | Target ~${signal.underlyingTargetLevel ?? "—"}`,
+      const html = [
+        `<b>🔴 TradePulse ${esc(signal.action)} — ${esc(signal.symbol)} [${esc(env.STRATEGY_MODE)}]</b>`,
+        `<i>Entry ~${signal.entryLimitPrice ?? "—"} | SL ~${signal.underlyingStopLevel ?? "—"} | Target ~${signal.underlyingTargetLevel ?? "—"}</i>`,
         `Valid ~30min — execute manually → http://127.0.0.1:${env.PORT}`,
+      ].join("\n");
+      try {
+        await this.telegram.send(html, "HTML");
+      } catch {
+        // notification failure must not affect signal state
+      }
+      return;
+    }
+    const o = signal.option;
+    const skipped = signal.status === "SKIPPED_RISK_BUDGET";
+    const engineTag = ({ supertrend: "ST", swing8: "SWING8", bbband: "BB", mom3: "MOM3", kcbb: "KCBB" } as Record<string, string>)[signal.engine ?? ""] ?? (signal.engine ?? "").toUpperCase();
+    if (skipped) {
+      const lines = [
+        `⚠️ TradePulse ${signal.action} SKIPPED — ${signal.symbol} [${engineTag}]`,
+        `${o.tradingsymbol} | ${o.strike} ${o.optionType} exp ${o.expiry.slice(5)} | Qty ${signal.quantity ?? "-"}`,
+        "Suppressed by risk rules — no action needed → http://127.0.0.1:" + env.PORT,
       ];
       try {
         await this.telegram.send(lines.join("\n"));
@@ -1822,19 +1858,13 @@ export class SignalEngine {
       }
       return;
     }
-    const o = signal.option;
-    const skipped = signal.status === "SKIPPED_RISK_BUDGET";
-    const lines = [
-      skipped
-        ? `⚠️ TradePulse ${signal.action} SKIPPED — ${signal.symbol}`
-        : `📈 TradePulse ${signal.action} — ${signal.symbol}`,
-      `${o.tradingsymbol} | ${o.strike} ${o.optionType} exp ${o.expiry.slice(5)} | Qty ${signal.quantity ?? "-"}`,
-      skipped
-        ? "Suppressed by risk rules — no action needed → http://127.0.0.1:" + env.PORT
-        : `Entry ~${signal.entryLimitPrice} | SL ~${signal.stopLossPremium} | Target ~${signal.targetPremium}\nValid until ${signal.approvalExpiresAt} → http://127.0.0.1:${env.PORT}`,
-    ];
+    const html = [
+      `<b>🔴 TradePulse ${esc(signal.action)} — ${esc(signal.symbol)} [${esc(engineTag)}]</b>`,
+      `<i>${esc(o.tradingsymbol)} | ${o.strike} ${esc(o.optionType)} exp ${esc(o.expiry.slice(5))} | Qty ${signal.quantity ?? "-"}</i>`,
+      `Entry ~${signal.entryLimitPrice} | SL ~${signal.stopLossPremium} | Target ~${signal.targetPremium}\nValid until ${signal.approvalExpiresAt} → http://127.0.0.1:${env.PORT}`,
+    ].join("\n");
     try {
-      await this.telegram.send(lines.join("\n"));
+      await this.telegram.send(html, "HTML");
     } catch {
       // notification failure must not affect signal state
     }

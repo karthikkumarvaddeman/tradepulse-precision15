@@ -16,7 +16,7 @@ export class KiteApiError extends Error {
   }
 }
 
-async function kiteFetch<T>(credentials: KiteCredentials, method: "GET" | "POST", path: string, options: { query?: Record<string, string>; body?: Record<string, string> } = {}): Promise<T> {
+async function kiteFetch<T>(credentials: KiteCredentials, method: "GET" | "POST" | "DELETE", path: string, options: { query?: Record<string, string>; body?: Record<string, string> } = {}): Promise<T> {
   if (!credentials.apiKey) {
     throw new KiteApiError("Kite API key is not configured. Set KITE_API_KEY.", 0);
   }
@@ -145,6 +145,70 @@ export async function fetchQuotes(credentials: KiteCredentials, keys: string[]):
     };
   }
   return normalized;
+}
+
+export interface PlaceOrderParams {
+  exchange: "NFO" | "BFO";
+  tradingsymbol: string;
+  transactionType: "BUY" | "SELL";
+  orderType: "LIMIT" | "SL" | "SL-M" | "MARKET";
+  quantity: number;
+  product: "MIS" | "NRML" | "CNC";
+  price: number;
+  triggerPrice?: number;
+  tag?: string;
+}
+
+/** Place a single order. Returns the broker order_id. Never retries. */
+export async function placeOrder(credentials: KiteCredentials, params: PlaceOrderParams): Promise<{ orderId: string }> {
+  const payload = await kiteFetch<{ data: { order_id: string } }>(credentials, "POST", "/orders/regular", {
+    body: {
+      exchange: params.exchange,
+      tradingsymbol: params.tradingsymbol,
+      transaction_type: params.transactionType,
+      order_type: params.orderType,
+      quantity: String(params.quantity),
+      product: params.product,
+      ...(params.price > 0 ? { price: params.price.toFixed(2) } : {}),
+      ...(params.triggerPrice != null ? { trigger_price: params.triggerPrice.toFixed(2) } : {}),
+      ...(params.tag ? { tag: params.tag.slice(0, 8) } : {}),
+    },
+  });
+  return { orderId: payload.data.order_id };
+}
+
+export interface KiteOrderStatus {
+  orderId: string;
+  status: string;
+  tradingsymbol: string;
+  transactionType: string;
+  quantity: number;
+  filledQuantity: number;
+  averagePrice: number;
+  statusMessage?: string;
+}
+
+/** Fetch the latest state of a single order for reconciliation. */
+export async function getOrderStatus(credentials: KiteCredentials, orderId: string): Promise<KiteOrderStatus | null> {
+  const payload = await kiteFetch<{ data: Record<string, unknown>[] }>(credentials, "GET", `/orders/${encodeURIComponent(orderId)}`);
+  const row = payload.data[payload.data.length - 1];
+  if (!row) return null;
+  return {
+    orderId: String(row.order_id ?? orderId),
+    status: String(row.status ?? "UNKNOWN"),
+    tradingsymbol: String(row.tradingsymbol ?? ""),
+    transactionType: String(row.transaction_type ?? ""),
+    quantity: Number(row.quantity ?? 0),
+    filledQuantity: Number(row.filled_quantity ?? 0),
+    averagePrice: Number(row.average_price ?? 0),
+    statusMessage: row.status_message ? String(row.status_message) : undefined,
+  };
+}
+
+/** Cancel a pending order. Returns true when the cancel request was accepted. */
+export async function cancelOrder(credentials: KiteCredentials, orderId: string): Promise<boolean> {
+  await kiteFetch(credentials, "DELETE", `/orders/${encodeURIComponent(orderId)}`);
+  return true;
 }
 
 /** Generate the login URL the user must open daily to obtain a request_token. */

@@ -237,11 +237,6 @@ export function averageVolume(candles: Candle[], period = 20): number | null {
   return sma(volumes, period);
 }
 
-export function relativeVolume(current: number, history: number[], period = 20): number | null {
-  const average = sma(history, period);
-  return average && average > 0 ? current / average : null;
-}
-
 export function isChronologicalAndComplete(candles: Candle[]): boolean {
   if (!candles.length) return false;
   for (const candle of candles) {

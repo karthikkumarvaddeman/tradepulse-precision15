@@ -20,10 +20,27 @@ const schema = z.object({
   FUTURES_SIGNALS_ENABLED: z.string().default("false"),
   POC_SIGNALS_ENABLED: z.string().default("false"),
   SWING_SIGNALS_ENABLED: z.string().default("false"),
-  SWING3M_ENABLED: z.string().default("false"),
+  SWING_TIER_ENABLED: z.string().default("true"),
+  EXPIRY_EVE_SKIP_ENABLED: z.string().default("true"),
+  MIDDAY_LULL_ENABLED: z.string().default("true"),
+  MIDDAY_LULL_START_MIN: z.coerce.number().int().min(0).max(1439).default(780),
+  MIDDAY_LULL_END_MIN: z.coerce.number().int().min(0).max(1439).default(840),
+  BB_TIER_ENABLED: z.string().default("true"),
+  KCBB_TIER_ENABLED: z.string().default("true"),
+  MOM3_TIER_ENABLED: z.string().default("true"),
+  PAPER_TELEGRAM_ENABLED: z.string().default("true"),
+  MOM3_OPTION_SIGNALS_ENABLED: z.string().default("false"),
+  KCBB_OPTION_SIGNALS_ENABLED: z.string().default("false"),
+  SWING8_SENSEX_ENABLED: z.string().default("false"),
+  CONFLUENCE_GATE_ENABLED: z.string().default("true"),
+  ENGINE_KILL_ENABLED: z.string().default("true"),
+  ENGINE_KILL_STREAK: z.coerce.number().default(3),
   INCLUDE_BREAKOUTS: z.string().default("false"),
   LIVE_ORDER_PLACEMENT_ENABLED: z.string().default("false"),
   KITE_STATIC_IP_CONFIRMED: z.string().default("false"),
+  AUTO_TRADE_ENABLED: z.string().default("false"),
+  AUTO_TRADE_ENGINES: z.string().default(""),
+  AUTO_TRADE_MAX_TRADES_PER_DAY: z.coerce.number().int().min(1).max(12).default(1),
   LIVE_ORDER_CONFIRMATION_PHRASE: z.string().optional(),
   KITE_API_KEY: z.string().optional(),
   KITE_API_SECRET: z.string().optional(),
@@ -41,9 +58,11 @@ const schema = z.object({
 });
 
 export const env = schema.parse(process.env);
-// Fail-closed: this repository has no implemented order-submit/reconciliation
-// workflow. Environment flags alone can never enable live broker orders.
-export const isLiveOrderEnabled = false;
+// Fail-closed: live orders require BOTH the explicit placement flag AND the
+// user's static-IP compliance confirmation. AUTO_TRADE_ENABLED alone can never
+// place orders — it only selects which approved signals skip manual approval.
+export const isLiveOrderEnabled =
+  env.LIVE_ORDER_PLACEMENT_ENABLED === "true" && env.KITE_STATIC_IP_CONFIRMED === "true";
 export const capitalConfigured = env.TRADING_CAPITAL_INR > 0 && env.TRADING_CAPITAL_INR < env.MAX_CAPITAL_INR;
 export const kiteConfigured = () => Boolean(env.KITE_API_KEY && env.KITE_ACCESS_TOKEN);
 export const kiteSecretConfigured = () => Boolean(env.KITE_API_KEY && env.KITE_API_SECRET);

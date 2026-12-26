@@ -1,3 +1,5 @@
+import { env } from "../config/env.js";
+
 export interface TelegramConfig {
   botToken?: string;
   chatId?: string;
@@ -17,7 +19,7 @@ export class TelegramNotifier {
     return Boolean(this.config.botToken && this.config.chatId);
   }
 
-  async send(message: string): Promise<void> {
+  async send(message: string, parseMode?: "HTML" | "MarkdownV2"): Promise<void> {
     if (!this.config.botToken || !this.config.chatId) {
       throw new Error("Telegram is not configured. Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID.");
     }
@@ -30,6 +32,7 @@ export class TelegramNotifier {
         chat_id: this.config.chatId,
         text: message,
         disable_web_page_preview: true,
+        ...(parseMode ? { parse_mode: parseMode } : {}),
       }),
       signal: AbortSignal.timeout(10_000),
     });
@@ -44,6 +47,12 @@ export class TelegramNotifier {
     if (!response.ok || !payload.ok) {
       throw new Error(`Telegram notification failed: ${payload.description ?? `HTTP ${response.status}`}`);
     }
+  }
+
+  /** Paper-tier alerts: tracked silently when PAPER_TELEGRAM_ENABLED=false. */
+  async sendPaper(message: string): Promise<void> {
+    if (env.PAPER_TELEGRAM_ENABLED !== "true") return;
+    await this.send(message);
   }
 
   async getUpdates(offset?: number, timeoutSeconds = 0): Promise<TelegramUpdate[]> {

@@ -91,6 +91,10 @@ export interface TradingSignal {
   approvalExpiresAt?: string;
   /** Which engine fired this signal: supertrend | swing8 | bbband | breakout | vwap | gapfade | combo | precision15 */
   engine?: string;
+  /** Broker order id when auto-trade placed the entry order. */
+  orderId?: string;
+  /** True when the entry order was placed by AUTO_TRADE mode, not manual approval. */
+  autoPlaced?: boolean;
 }
 
 export interface SignalDecision {

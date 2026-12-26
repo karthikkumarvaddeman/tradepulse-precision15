@@ -1,4 +1,4 @@
-import { supertrend, bollinger } from "../indicators/indicators.js";
+import { supertrend, bollinger, ema, atr } from "../indicators/indicators.js";
 import type { Candle } from "../domain/types.js";
 
 export type AltAction = "BUY_CALL" | "BUY_PUT" | null;
@@ -34,18 +34,56 @@ export function dayHiLoBreakout(dayCandles: Candle[], i: number): AltAction {
   return null;
 }
 
-/** Bollinger(20, 2.5) breakout on trailing history + day candles. Close crosses outside band → continuation. */
-export function bbBreakout20x2_5(series: Candle[], idx: number): AltAction {
-  if (idx < 1) return null;
-  const nowCloses = series.slice(0, idx + 1).map((c) => c.close);
-  const prevCloses = series.slice(0, idx).map((c) => c.close);
-  const nowBB = bollinger(nowCloses, 20, 2.5);
-  const prevBB = bollinger(prevCloses, 20, 2.5);
-  if (!nowBB || !prevBB) return null;
-  const cur = series[idx]!.close, prevClose = series[idx - 1]!.close;
-  if (prevClose <= prevBB.upper && cur > nowBB.upper) return "BUY_CALL";
-  if (prevClose >= prevBB.lower && cur < nowBB.lower) return "BUY_PUT";
+/**
+ * Squeeze-fire (KC+BB): Bollinger(20,2) contracting inside Keltner(EMA20 ± 2*ATR10)
+ * then expanding back outside = volatility release. Backtested +15-18 pts/tr on
+ * 240d/120d NIFTY+SENSEX 15m — positive both windows, ~30% win rate.
+ */
+export function squeezeFire15m(series: Candle[], idx: number): AltAction {
+  if (idx < 30 || series.length < 40) return null;
+  const win = series.slice(Math.max(0, idx - 60), idx + 1);
+  const closes = win.map((c) => c.close);
+  const e20 = ema(closes, 20);
+  const a10 = atr(win, 10);
+  const bbNow = bollinger(closes, 20, 2);
+  const closesPrev = closes.slice(0, -1);
+  const bbPrev = bollinger(closesPrev, 20, 2);
+  if (e20 == null || a10 == null || !bbNow || !bbPrev) return null;
+  // Keltner on current and prior windows
+  const winPrev = series.slice(Math.max(0, idx - 61), idx);
+  const e20p = ema(winPrev.map((c) => c.close), 20);
+  const a10p = atr(winPrev, 10);
+  if (e20p == null || a10p == null) return null;
+  const kcUpNow = e20 + 2 * a10, kcLoNow = e20 - 2 * a10;
+  const kcUpPrev = e20p + 2 * a10p, kcLoPrev = e20p - 2 * a10p;
+  const wasIn = bbPrev.upper < kcUpPrev && bbPrev.lower > kcLoPrev;
+  if (!wasIn) return null;
+  if (bbNow.upper > kcUpNow) return "BUY_CALL";
+  if (bbNow.lower < kcLoNow) return "BUY_PUT";
   return null;
+}
+
+/**
+ * MOM3: 3 consecutive same-direction 15m closes, only when NOT inside a
+ * KC(EMA20 ± 2*ATR10) squeeze. Combo-sweep: +19/+36 pts/tr both windows;
+ * premium backtest 62d: +₹1,137 over 85 trades, 56% win, PF 1.14 — the only
+ * new formula positive at both index and premium level. Paper evidence tier.
+ */
+export function mom3Fire15m(series: Candle[], idx: number): AltAction {
+  if (idx < 4 || series.length < 45) return null;
+  const d1 = Math.sign(series[idx]!.close - series[idx - 1]!.close);
+  const d2 = Math.sign(series[idx - 1]!.close - series[idx - 2]!.close);
+  const d3 = Math.sign(series[idx - 2]!.close - series[idx - 3]!.close);
+  if (!(d1 !== 0 && d1 === d2 && d2 === d3)) return null;
+  const win = series.slice(Math.max(0, idx - 60), idx + 1);
+  const closes = win.map((c) => c.close);
+  const bb = bollinger(closes, 20, 2);
+  const e20 = ema(closes, 20);
+  const a10 = atr(win, 10);
+  if (!bb || e20 == null || a10 == null) return null;
+  const inSqueeze = bb.upper < e20 + 2 * a10 && bb.lower > e20 - 2 * a10;
+  if (inSqueeze) return null;
+  return d1 === 1 ? "BUY_CALL" : "BUY_PUT";
 }
 
 /** Swing break N=8: close breaks prior 8-candle high/low with range >= 0.8*ATR.

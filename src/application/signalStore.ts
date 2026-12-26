@@ -93,7 +93,7 @@ export class SignalStore {
 
   close(id: string, realizedPnlInr: number, now = new Date()): boolean {
     const signal = this.signals.find((s) => s.id === id);
-    if (!Number.isFinite(realizedPnlInr) || !Number.isFinite(now.getTime()) || !signal || signal.status !== "CANDIDATE" || this.closedIds.has(id)) return false;
+    if (!Number.isFinite(realizedPnlInr) || !Number.isFinite(now.getTime()) || !signal || (signal.status !== "CANDIDATE" && signal.status !== "ORDER_PENDING") || this.closedIds.has(id)) return false;
     const previousStatus = signal.status;
     this.closedIds.add(id);
     signal.status = "CLOSED_MANUAL";
@@ -106,6 +106,29 @@ export class SignalStore {
       this.closedTrades.delete(id);
       signal.status = previousStatus;
       throw new Error(`Could not persist realized P&L; signal remains open: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return true;
+  }
+
+  /** All manually-closed trade records (for per-engine streak tracking). */
+  closedTradeRecords(): ClosedTradeRecord[] {
+    return [...this.closedTrades.values()];
+  }
+
+  /** Annotate a signal after an auto-trade order attempt. Persists immediately. */
+  recordOrderPlacement(id: string, orderId: string): boolean {
+    const signal = this.signals.find((s) => s.id === id);
+    if (!signal || signal.status !== "CANDIDATE") return false;
+    signal.status = "ORDER_PENDING";
+    signal.orderId = orderId;
+    signal.autoPlaced = true;
+    try {
+      this.persist();
+    } catch (error) {
+      signal.status = "CANDIDATE";
+      delete signal.orderId;
+      delete signal.autoPlaced;
+      throw new Error(`Could not persist order placement; signal remains a manual candidate: ${error instanceof Error ? error.message : String(error)}`);
     }
     return true;
   }
